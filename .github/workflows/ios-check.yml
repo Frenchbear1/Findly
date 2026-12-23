@@ -71,7 +71,7 @@ jobs:
             [ "$pages" = 300 ] && break
           done
           sleep 4; mkdir -p shots; xcrun simctl io "$udid" screenshot shots/findly.png || true
-          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i '^App' && cp ~/Library/Logs/DiagnosticReports/App* shots/ || true
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep '^App-' && cp ~/Library/Logs/DiagnosticReports/App-* shots/ || true
           echo "pages read: $pages"
           kill -0 "$pid" && [ "$pages" = 300 ] || { echo "::error::opened, but read $pages of 300 pages"; exit 1; }
       - uses: actions/upload-artifact@v4
