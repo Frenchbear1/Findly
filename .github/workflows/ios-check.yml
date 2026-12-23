@@ -1,5 +1,6 @@
-# Compiles the iOS app for the simulator (no signing) so Swift mistakes show up before a
-# TestFlight build is attempted. Manual only: macOS minutes count 10x against the free quota.
+# Compiles the iOS app for the simulator (no signing), then opens it on a simulated iPhone and has it read
+# a PDF, so mistakes show up before a TestFlight build is attempted. Manual only.
+# xcode-27 is GitHub's standard Mac with the iOS 27 SDK (free for a public repository; the -xlarge one isn't).
 name: iOS build check
 
 on:
@@ -7,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -18,11 +19,64 @@ jobs:
       - run: npm ci && npm run sync
       - name: Build for the simulator
         run: |
+          xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
           xcodebuild build \
             -project ios/App/App.xcodeproj \
             -scheme App \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log; code=${PIPESTATUS[0]}
           grep -E "error:" build.log | sort -u | head -10 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
           exit $code
+
+      # An app can compile and still not open (iOS 27 stops ones without the scene life cycle at launch).
+      - name: Open it and read a PDF
+        run: |
+          app=$(ls -d "$RUNNER_TEMP"/dd/Build/Products/Debug-iphonesimulator/*.app | head -1)
+          id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          udid=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          v = lambda r: [int(x) for x in r.rsplit("iOS-", 1)[1].split("-")]
+          runs = sorted((r for r in d if "iOS-" in r and any("iPhone" in x["name"] for x in d[r])), key=v)
+          print(next(x["udid"] for x in d[runs[-1]] if "iPhone" in x["name"]))')
+          xcrun simctl list devices | grep "$udid"
+          xcrun simctl boot "$udid"; xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$app"
+          data=$(xcrun simctl get_app_container "$udid" "$id" data)
+          mkdir -p "$data/Documents"
+          python3 - "$data/Documents/Check.pdf" <<'PY'
+          import sys
+          n = 300
+          objs = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count %d/Kids[%s]>>" % (n, " ".join("%d 0 R" % (4 + 2 * i) for i in range(n))), "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+          for i in range(n):
+              s = "BT /F1 14 Tf 72 700 Td (Page %d of the check. Carburetor icing and runway needle%d.) Tj ET" % (i + 1, i)
+              objs.append("<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 3 0 R>>>>/Contents %d 0 R>>" % (5 + 2 * i))
+              objs.append("<</Length %d>>stream\n%s\nendstream" % (len(s), s))
+          out, at = b"%PDF-1.4\n", []
+          for k, o in enumerate(objs):
+              at.append(len(out)); out += ("%d 0 obj%s\nendobj\n" % (k + 1, o)).encode()
+          x = len(out)
+          out += ("xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)).encode() + b"".join(b"%010d 00000 n \n" % a for a in at)
+          out += ("trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % (len(objs) + 1, x)).encode()
+          open(sys.argv[1], "wb").write(out)
+          PY
+          pid=$(xcrun simctl launch "$udid" "$id" | awk '{print $2}'); echo "launched as $pid"
+          db="$data/Library/Application Support/findly-text.sqlite"; pages=0
+          for i in $(seq 1 40); do
+            sleep 3
+            if ! kill -0 "$pid" 2>/dev/null; then echo "::error::the app closed by itself"; break; fi
+            pages=$(sqlite3 "$db" 'select count(*) from pages p join sig s on s.id = p.id' 2>/dev/null || echo 0)
+            [ "$pages" = 300 ] && break
+          done
+          sleep 4; mkdir -p shots; xcrun simctl io "$udid" screenshot shots/findly.png || true
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i '^App' && cp ~/Library/Logs/DiagnosticReports/App* shots/ || true
+          echo "pages read: $pages"
+          kill -0 "$pid" && [ "$pages" = 300 ] || { echo "::error::opened, but read $pages of 300 pages"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check
+          path: shots
+          retention-days: 7
