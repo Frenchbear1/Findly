@@ -36,10 +36,10 @@ jobs:
           app=$(ls -d "$RUNNER_TEMP"/dd/Build/Products/Debug-iphonesimulator/*.app | head -1)
           id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
           udid=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
+          import json, re, sys
           d = json.load(sys.stdin)["devices"]
-          v = lambda r: [int(x) for x in r.rsplit("iOS-", 1)[1].split("-")]
-          runs = sorted((r for r in d if "iOS-" in r and any("iPhone" in x["name"] for x in d[r])), key=v)
+          v = lambda r: [int(x) for x in re.search(r"iOS-(\d+(?:-\d+)*)$", r)[1].split("-")]
+          runs = sorted((r for r in d if re.search(r"iOS-\d+(-\d+)*$", r) and any("iPhone" in x["name"] for x in d[r])), key=v)
           print(next(x["udid"] for x in d[runs[-1]] if "iPhone" in x["name"]))')
           xcrun simctl list devices | grep "$udid"
           xcrun simctl boot "$udid"; xcrun simctl bootstatus "$udid" -b
