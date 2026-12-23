@@ -15,12 +15,15 @@ export const MODES = {
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function normalizeQuery(q) {
-  return q.replace(/[“”„]/g, '"').replace(/ /g, ' ');
+  // (page text is stored NFKC: an accented word pasted from a Mac, or a ligature, has to be written the same way)
+  return q.normalize('NFKC').replace(/[“”„]/g, '"').replace(/\u00a0/g, ' ');
 }
 
+// every dash a document might be set with: typing a plain - finds them all
+const DASHES = /[-‐‑‒–—−]/g;
 // One literal piece of a term -> regex source, tolerant of curly quotes and dash styles.
 function pieceSource(p) {
-  return escapeRe(p).replace(/['’‘]/g, "['’‘]").replace(/[–—]/g, '[-–—]');
+  return escapeRe(p).replace(/['’‘]/g, "['’‘]").replace(/"/g, '["“”]').replace(DASHES, '[-‐‑‒–—−]');
 }
 
 function termSource(raw, wholeWord) {
@@ -33,11 +36,59 @@ function termSource(raw, wholeWord) {
 }
 
 function makeTerm(label, source, opts, neg = false) {
-  return { label, src: source, re: new RegExp(source, 'g' + 'u' + (opts.matchCase ? '' : 'i')), neg };
+  // (plain ASCII patterns don't need the slower Unicode mode)
+  const u = /[^\x00-\x7f‘’“”‐‑‒–—−]|\\p/.test(source) ? 'u' : '';
+  // for the iPhone's own matcher: the words, each split at its wildcards
+  const words = label.trim().split(/\s+/).filter(Boolean).map((w) => w.split('*'));
+  return { label, src: source, re: new RegExp(source, 'g' + u + (opts.matchCase ? '' : 'i')), neg, words };
 }
-// The runs of three or more letters or digits a term's matches must contain: what a text index can look up
-// to narrow the pages before matching exactly (see the iPhone's ISIndexPlugin).
-const literals = (label) => label.split(/[\s*]+/).flatMap((w) => w.match(/[\p{L}\p{N}]{3,}/gu) || []);
+// ---------- page signatures ----------
+// A 1 KB fingerprint of each page: one bit for every run of three letters or digits on it. A search first checks
+// the fingerprints: a page missing any run a word needs can't match, so it's never read. That leaves a handful of
+// pages for most searches, however big the library. (The iPhone keeps the same fingerprints in its database: the
+// two have to be worked out identically, see ISTextStore.swift.)
+export const SIG_BYTES = 1024;
+const CODE = new Int8Array(0x10000).fill(-1); // a-z → 0-25 (either case), 0-9 → 26-35
+for (let i = 0; i < 26; i++) CODE[65 + i] = CODE[97 + i] = i;
+for (let i = 0; i < 10; i++) CODE[48 + i] = 26 + i;
+CODE[0x212a] = 10; CODE[0x17f] = 18; // the Kelvin sign and long s match k and s
+const sigBit = (a, b, c) => Math.imul(a * 1296 + b * 36 + c, 0x9e3779b1) >>> 19;
+export function addSig(text, out, at) {
+  let a = -1, b = -1;
+  for (let i = 0; i < text.length; i++) {
+    const c = CODE[text.charCodeAt(i)];
+    if (a >= 0 && b >= 0 && c >= 0) { const h = sigBit(a, b, c); out[at + (h >> 3)] |= 1 << (h & 7); }
+    a = b; b = c;
+  }
+}
+/** The bits a page must have for a term to be on it. */
+function termBits(label) {
+  const bits = new Set();
+  for (const w of label.split(/[\s*]+/)) {
+    let a = -1, b = -1;
+    for (let i = 0; i < w.length; i++) {
+      const c = CODE[w.charCodeAt(i)];
+      if (a >= 0 && b >= 0 && c >= 0) bits.add(sigBit(a, b, c));
+      a = b; b = c;
+    }
+  }
+  return [...bits];
+}
+/** (signatures, offset) → whether that page could match; null when the query can't be narrowed at all. */
+function sieve(mode, terms, ast) {
+  const T = terms.map((t) => (t.bits.length ? t.bits : null));
+  const has = (bits, sig, at) => { for (const h of bits) if (!(sig[at + (h >> 3)] & (1 << (h & 7)))) return false; return true; };
+  if (mode === 'boolean') {
+    const can = (n) => (n.type === 'term' ? !!T[n.idx] : n.type === 'and' ? n.kids.some(can) : n.type === 'or' ? n.kids.every(can) : false);
+    if (!can(ast)) return null;
+    const ok = (n, s, at) => (n.type === 'term' ? !T[n.idx] || has(T[n.idx], s, at) : n.type === 'and' ? n.kids.every((k) => ok(k, s, at)) : n.type === 'or' ? n.kids.some((k) => ok(k, s, at)) : true);
+    return (s, at) => ok(ast, s, at);
+  }
+  const pos = terms.map((t, i) => (t.neg ? null : T[i])).filter((_, i) => !terms[i].neg);
+  if (mode === 'any' || mode === 'phrase') return pos.every(Boolean) ? (s, at) => pos.some((b) => has(b, s, at)) : null;
+  const need = pos.filter(Boolean);
+  return need.length ? (s, at) => need.every((b) => has(b, s, at)) : null;
+}
 
 // "quoted phrases", plain words and -exclusions
 function splitTerms(q) {
@@ -249,7 +300,7 @@ export function compile(rawQuery, opts) {
   const dist = Math.max(1, Number(opts.near) || 8);
   // colour slots only for positive terms
   let slot = 0;
-  for (const t of terms) t.color = t.neg ? -1 : slot++ % 6;
+  for (const t of terms) { t.color = t.neg ? -1 : slot++ % 6; t.bits = termBits(t.label); }
 
   function match(text) {
     if (!text) return null;
@@ -297,13 +348,25 @@ export function compile(rawQuery, opts) {
     return mergeRanges(ranges);
   }
 
+  // how many hits a page has, without listing them (only when that's cheap to know: one plain term)
+  const lone = mode !== 'near' && mode !== 'boolean' && posIdx.length === 1 && !negIdx.length ? terms[posIdx[0]].re : null;
+  function count(text) {
+    if (!lone) return match(text)?.length || 0;
+    let n = 0;
+    lone.lastIndex = 0;
+    for (let m; n < MAX_PER_TERM && (m = lone.exec(text));) { if (m[0].length) n++; else lone.lastIndex++; }
+    return n;
+  }
+
   return {
     mode,
+    count,
+    sieve: sieve(mode, terms, ast),
     terms: terms.map((t) => ({ label: t.label, neg: t.neg, color: t.color })),
     match,
     soft,
     // the same query for another engine to run (the iPhone's text index): patterns and how to combine them
-    plan: { mode, dist, matchCase: !!opts.matchCase, ast, terms: terms.map((t) => ({ src: t.src, neg: t.neg, color: t.color, lits: literals(t.label) })) },
+    plan: { mode, dist, matchCase: !!opts.matchCase, whole: !!opts.wholeWord, ast, terms: terms.map((t) => ({ src: t.src, neg: t.neg, color: t.color, bits: t.bits, words: t.words })) },
   };
 }
 

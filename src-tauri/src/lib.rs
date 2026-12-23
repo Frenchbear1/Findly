@@ -52,8 +52,11 @@ static ROOT_READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// The library folder: the one you picked, or the default (see default_root) until you pick one.
 fn root(app: &AppHandle) -> Result<PathBuf, String> {
-    let saved = fs::read_to_string(config_file(app)?).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir());
+    let saved = fs::read_to_string(config_file(app)?).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(PathBuf::from);
     let dir = match saved {
+        // the folder you picked isn't there (a drive that's unplugged, iCloud Drive not started yet): say so. Falling
+        // back to an empty folder made every document look deleted, and the library was emptied to match
+        Some(p) if !p.is_dir() => return Err(format!("the library folder isn’t available right now ({})", p.display())),
         Some(p) => p,
         None => {
             let dir = default_root(app)?;
@@ -109,7 +112,7 @@ struct Info { root: String, url_root: String }
 struct Entry { path: String, size: u64, mtime: f64 }
 
 #[derive(Serialize)]
-struct Listing { files: Vec<Entry>, pending: u32, waiting: Vec<String>, cloud: bool }
+struct Listing { files: Vec<Entry>, pending: u32, waiting: Vec<String>, unread: Vec<String>, cloud: bool }
 
 #[tauri::command]
 fn info(app: AppHandle) -> Result<Info, String> {
@@ -122,8 +125,10 @@ fn info(app: AppHandle) -> Result<Info, String> {
 fn list(app: AppHandle) -> Result<Listing, String> {
     let r = root(&app)?;
     let mut files = Vec::new();
-    fn walk(dir: &Path, root: &Path, out: &mut Vec<Entry>) {
-        let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut unread = Vec::new(); // folders that couldn't be looked into just now: what's in them isn't gone
+    fs::read_dir(&r).map_err(|e| e.to_string())?;
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<Entry>, unread: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(dir) else { unread.push(rel_of(root, dir)); return };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             // .findly (the library's organisation and each document's text, shared through iCloud) is read too
@@ -131,22 +136,35 @@ fn list(app: AppHandle) -> Result<Listing, String> {
             if (name.starts_with('.') && !ours) || name.starts_with('~') || name == "desktop.ini" || name == "Thumbs.db" { continue; }
             let p = e.path();
             let Ok(md) = e.metadata() else { continue };
-            if md.is_dir() { walk(&p, root, out); continue; }
+            if md.is_dir() { walk(&p, root, out, unread); continue; }
             let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as f64).unwrap_or(0.0);
             out.push(Entry { path: rel_of(root, &p), size: md.len(), mtime });
         }
     }
-    walk(&r, &r, &mut files);
-    Ok(Listing { files, pending: 0, waiting: vec![], cloud: false })
+    walk(&r, &r, &mut files, &mut unread);
+    Ok(Listing { files, pending: 0, waiting: vec![], unread, cloud: false })
 }
 
 #[tauri::command]
-fn write(app: AppHandle, path: String, data: String, append: Option<bool>) -> Result<serde_json::Value, String> {
+fn write(app: AppHandle, path: String, data: String, append: Option<bool>, last: Option<bool>) -> Result<serde_json::Value, String> {
     let p = at(&app, &path)?;
     if let Some(dir) = p.parent() { fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
     let bytes = B64.decode(data.as_bytes()).map_err(|e| e.to_string())?;
-    let mut f = fs::OpenOptions::new().create(true).write(true).append(append.unwrap_or(false)).truncate(!append.unwrap_or(false)).open(&p).map_err(|e| e.to_string())?;
+    let append = append.unwrap_or(false);
+    let last = last.unwrap_or(!append);
+    // a file sent in pieces is put together next to its place under a temporary name (which nothing lists) and takes
+    // its own name once it's whole, so your other devices never get half a document. What's being received from
+    // another device is written straight to its own hidden folder.
+    let direct = path.starts_with(".transfer/");
+    let to = if direct || (!append && last) && !p.exists() { p.clone() } else {
+        p.with_file_name(format!("~{}.part", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))
+    };
+    let mut o = fs::OpenOptions::new();
+    if append { o.append(true); if direct { o.create(true); } } else { o.write(true).create(true).truncate(true); }
+    let mut f = o.open(&to).map_err(|e| e.to_string())?;
     f.write_all(&bytes).map_err(|e| e.to_string())?;
+    drop(f);
+    if last && to != p { fs::rename(&to, &p).map_err(|e| { let _ = fs::remove_file(&to); e.to_string() })?; }
     Ok(serde_json::json!({ "path": path }))
 }
 

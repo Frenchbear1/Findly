@@ -4,11 +4,13 @@
 // File layout: "ISBACKUP1\n", a 12-digit header length, the header (JSON), then the binary parts back to back.
 // Binary values (file bytes, pictures on boards) are swapped in the header for { __bin: i } markers.
 
-import { isNative, readBytes, saveBytes, writeBytes, removeFile, listFiles } from './native.js';
+import { isNative, readBytes, saveBytes, writeBytes, removeFile, listFiles, whenHere, Files } from './native.js';
 
 const MAGIC = 'ISBACKUP1\n';
 const DBS = ['instant-search', 'instant-search-boards'];
 const LS_PREFIX = 'instant-search';
+// settings that belong to one device (which device it is, where you were): never carried to another one
+const OWN = /^instant-search:(device|stateAt|place|alive|marking|offered:.*)$/;
 
 // open a database; with stores given, make any that are missing (all of the app's stores are keyed by id)
 function openDb(name, version, stores = []) {
@@ -32,6 +34,7 @@ function eachOf(db, store, fn) {
     r.onerror = () => reject(r.error);
   });
 }
+const keysOf = (db, store) => new Promise((resolve, reject) => { const r = db.transaction([store], 'readonly').objectStore(store).getAllKeys(); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 const BIG_ROW = 64 * 1024; // a row bigger than this (a document's text) goes in the binary part, not the header
 
 // swap binary values for markers; parts collects the bytes
@@ -89,8 +92,12 @@ export async function inventory() {
   if (!(await exists('instant-search'))) return [];
   const db = await openDb('instant-search');
   const out = [];
-  try { if (db.objectStoreNames.contains('docs')) await eachOf(db, 'docs', (d) => out.push({ id: d.id, name: d.name, size: d.size || 0, pages: d.pages || 0, hash: d.hash || '' })); }
-  finally { db.close(); }
+  try {
+    // a document whose text never made it (an import stopped half way) isn't here: it has to come in again
+    const texts = new Set(textSource?.ids() || []);
+    if (db.objectStoreNames.contains('texts')) for (const id of await keysOf(db, 'texts')) texts.add(id);
+    if (db.objectStoreNames.contains('docs')) await eachOf(db, 'docs', (d) => { if (texts.has(d.id)) out.push({ id: d.id, name: d.name, size: d.size || 0, pages: d.pages || 0, hash: d.hash || '' }); });
+  } finally { db.close(); }
   return out;
 }
 export function alreadyHere(have) {
@@ -125,7 +132,7 @@ export const setTextSource = (src) => { textSource = src; };
 export async function backupStream({ have = null } = {}) {
   const parts = [];
   const dbs = {};
-  let skip = new Set(), sending = 0;
+  let skip = new Set(), sending = 0, missing = 0, offline = false;
   const sizes = isNative ? new Map((await listFiles()).map((f) => [f.path, f.size])) : null;
   for (const name of DBS) {
     if (!(await exists(name))) continue; // opening a database that isn't there would create an empty one
@@ -154,8 +161,14 @@ export async function backupStream({ have = null } = {}) {
             rows.push(pack({ id: r.id, bytes: new TextDecoder().decode(bytes) }, parts));
             continue;
           }
-          if (!sizes.has(r.path)) continue;
-          parts.push({ size: sizes.get(r.path), kind: 'blob', read: async () => new Blob([await readBytes(r.path)]) });
+          let size = sizes.get(r.path);
+          if (size === undefined) {
+            // in iCloud and not on this device: fetched for the backup (it used to be left out without a word); if
+            // iCloud can't be reached, the rest aren't waited for one by one
+            if (!offline) try { await whenHere(r.path); size = (await Files.stat({ path: r.path })).size; } catch { offline = true; }
+            if (size === undefined) { missing++; continue; }
+          }
+          parts.push({ size, kind: 'blob', read: async () => new Blob([await readBytes(r.path)]) });
           rows.push({ id: r.id, bytes: { __bin: parts.length - 1 } });
         }
         stores[s] = rows;
@@ -189,7 +202,7 @@ export async function backupStream({ have = null } = {}) {
   const ls = {};
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
-    if (k && k.startsWith(LS_PREFIX)) ls[k] = localStorage.getItem(k);
+    if (k && k.startsWith(LS_PREFIX) && !OWN.test(k)) ls[k] = localStorage.getItem(k);
   }
   const lib = dbs['instant-search']?.stores || {};
   const header = JSON.stringify({
@@ -202,7 +215,7 @@ export async function backupStream({ have = null } = {}) {
   const size = head.length + parts.reduce((t, p) => t + (p.data ? p.data.size : p.size), 0);
   return {
     head, size,
-    summary: { docs: (lib.docs || []).length, sending, folders: (lib.folders || []).length },
+    summary: { docs: (lib.docs || []).length, missing, sending, folders: (lib.folders || []).length },
     parts: parts.map((p) => ({ size: p.data ? p.data.size : p.size, read: p.data ? async () => p.data : p.read })),
   };
 }
@@ -356,9 +369,9 @@ export async function readBackup(file) {
       return;
     }
     const old = [];
-    for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith(LS_PREFIX)) old.push(k); }
+    for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith(LS_PREFIX) && !OWN.test(k)) old.push(k); }
     old.forEach((k) => localStorage.removeItem(k));
-    for (const [k, v] of Object.entries(header.localStorage || {})) localStorage.setItem(k, v);
+    for (const [k, v] of Object.entries(header.localStorage || {})) if (!OWN.test(k)) localStorage.setItem(k, v);
   }
   /** How many documents already here had their details changed by the last merge. */
   const metaCount = () => metaChanged;

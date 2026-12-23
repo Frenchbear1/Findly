@@ -20,11 +20,9 @@ export class NativeTexts {
     this.lens = new Map(); // id -> [characters per page]
     this.cache = new Map(); // `${id}:${n}` -> text, least recently used first
     this.waits = new Map(); // `${id}:${from}` -> pending fetch
-    this.fts = false;
   }
   async init() {
     const r = await Index.info();
-    this.fts = !!r.fts;
     this.lens = new Map(Object.entries(r.docs || {}));
     this.openings = new Map();
     Index.openings().then((o) => { this.openings = new Map(Object.entries(o.docs || {})); }).catch(() => {});
@@ -116,14 +114,16 @@ export class NativeTexts {
     if (first) this.openings?.set(id, first.slice(0, 1200));
     for (const k of [...this.cache.keys()]) if (k.startsWith(id + ':')) this.cache.delete(k);
     pages.slice(0, 40).forEach((t, i) => this.remember(id, i, t));
-    this.pending = (this.pending || Promise.resolve()).then(() => this.write(id, pages)).catch(() => {});
+    this.pending = (this.pending || Promise.resolve()).then(() => this.write(id, pages)).catch((e) => { this.failed = e; });
     return this;
   }
   async write(id, pages) {
     const STEP = 300;
     if (!pages.length) { await Index.put({ id, pages: [] }); return; }
-    for (let a = 0; a < pages.length; a += STEP) await Index.put({ id, pages: pages.slice(a, a + STEP), append: a > 0 });
+    for (let a = 0; a < pages.length; a += STEP) await Index.put({ id, pages: pages.slice(a, a + STEP), append: a > 0, at: a });
   }
+  /** The error of a write that failed since last asked (the phone is full, say). */
+  takeError() { const e = this.failed; this.failed = null; return e; }
   /** Resolves once everything given to set() is in the database. */
   flushed() { return this.pending || Promise.resolve(); }
   delete(id) {

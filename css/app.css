@@ -347,6 +347,7 @@ body.side-hidden .sidebar { display: none; }
 .content:has(> .outline[hidden]) { grid-template-columns: minmax(0, 1fr) minmax(0, 1124px) minmax(0, 1fr); }
 .col { min-width: 0; width: 100%; }
 :root { --z: 1; }
+.list-pad { overflow-anchor: none; } /* stands in for the pages of a very long list that aren't drawn */
 .doc-sec { width: min(100%, max(560px, calc(840px * var(--z)))); margin-inline: auto; }
 /* in the reader the title, page number and count live in the bar above, once */
 #reader .doc-head { display: none; }

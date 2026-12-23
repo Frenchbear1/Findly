@@ -25,7 +25,7 @@ const onFocus = (cb) => {
 const desktopFiles = shell === 'windows' ? {
   info: () => invoke('info'),
   list: () => invoke('list'),
-  write: ({ path, data, append }) => invoke('write', { path, data, append }),
+  write: ({ path, data, append, last }) => invoke('write', { path, data, append, last }),
   freeName: ({ name, folder }) => invoke('free_name', { name, folder: folder || null }),
   remove: ({ path }) => invoke('remove', { path }),
   rename: ({ from, name }) => invoke('rename', { from, name }),
@@ -67,6 +67,7 @@ export const revealLibrary = () => Files.reveal?.();
 
 /** The bytes of a file in the library folder. */
 export async function readBytes(path) {
+  await whenHere(path);
   const r = await fetch(await fileUrl(path));
   if (!r.ok) throw new Error(`“${path}” is missing from the Findly folder`);
   return r.arrayBuffer();
@@ -88,13 +89,13 @@ export async function saveBytes(name, data, folder = '', onPart) {
   await writeBytes(path, data, onPart);
   return path;
 }
-/** Writes bytes to a path, a few MB at a time. */
+/** Writes bytes to a path, a few MB at a time. (`last` puts the finished file in place: until then nothing shows.) */
 export async function writeBytes(path, data, onPart) {
   const u8 = data instanceof Uint8Array ? data : typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data instanceof Blob ? await data.arrayBuffer() : data);
   const step = 3 * 1024 * 1024;
-  if (!u8.length) return Files.write({ path, data: '', append: false });
+  if (!u8.length) return Files.write({ path, data: '', append: false, last: true });
   for (let i = 0; i < u8.length; i += step) {
-    await Files.write({ path, data: b64(u8.subarray(i, i + step)), append: i > 0 });
+    await Files.write({ path, data: b64(u8.subarray(i, i + step)), append: i > 0, last: i + step >= u8.length });
     onPart?.(Math.min(1, (i + step) / u8.length));
   }
 }
@@ -131,7 +132,7 @@ export async function diskFile(path) {
 export const cloudStatus = () => (Files.cloud ? Files.cloud().catch(() => ({ available: false, on: false })) : Promise.resolve({ available: false, on: false }));
 export const setCloud = (on) => Files.setCloud({ on }); // (the library moves first: see libraryMoved)
 /** The library finished moving between iCloud and this device: ask where it is now. */
-export const libraryMoved = () => { rootP = null; };
+export const libraryMoved = () => { rootP = null; herePaths.clear(); };
 /** Documents renamed while the library moved (another of the same name was already there): { old path: new path } */
 export const takeMoved = async () => (Files?.takeMoved ? (await Files.takeMoved()).moved || {} : {});
 export const listAll = async () => Files.list();
@@ -142,7 +143,19 @@ export const syncNow = () => (Files?.syncNow ? Files.syncNow().catch(() => {}) :
 /** Documents the app has taken in from iCloud since last asked: [{ id, path, name, size, meta, lens, opening, order?, folderId?, enabled? }] */
 export const takeSynced = async () => (Files?.takeSynced ? (await Files.takeSynced()).docs || [] : []);
 /** Every document file the library has (or is reading): the app never takes these in a second time. */
-export const setKnown = (paths) => (Files?.setKnown ? Files.setKnown({ paths }).catch(() => {}) : Promise.resolve());
+export const setKnown = (paths, ids = {}) => (Files?.setKnown ? Files.setKnown({ paths, ids }).catch(() => {}) : Promise.resolve());
+/** Leave a document's text in iCloud for your other devices, straight from the phone's database: → whether it was needed */
+export const shareText = Files?.shareText ? async (d, meta) => !!(await Files.shareText({ id: d.id, name: d.name, size: d.size || 0, meta })).shared : null;
+/** Text in the phone's database that belongs to no document (ids): cleared away. */
+export const sweepTexts = (ids) => (Files?.sweep && ids.length ? Files.sweep({ ids }).catch(() => {}) : Promise.resolve());
+// files known to be on this device, so each is only asked about once
+const herePaths = new Set();
+/** Waits for a file that's still in iCloud to be on this device (rejects if it takes too long). */
+export async function whenHere(path) {
+  if (!Files?.ready || herePaths.has(path)) return;
+  await Files.ready({ path });
+  herePaths.add(path);
+}
 /** "Sync in the background" (iOS wakes Findly now and then to take in new documents). */
 export const setBackgroundSync = (on) => Files.setBackground({ on });
 
@@ -179,6 +192,7 @@ export const forgetPages = (paths) => { if (paths.length) PdfDraw?.forget({ path
 /** A library PDF for pdf.js read in pieces, as it needs them (its pages, its index), instead of the whole file
  *  being loaded into the page first: a long manual can be tens of megabytes, and results jump between several. */
 export async function pdfRange(path) {
+  await whenHere(path);
   const url = await fileUrl(path);
   const get = async (a, b) => {
     for (let k = 0; ; k++) {

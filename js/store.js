@@ -74,9 +74,8 @@ export const store = {
   async addDoc(meta, pages, fileBytes) {
     let rec = fileBytes ? { id: meta.id, bytes: fileBytes } : null;
     if (isNative && (fileBytes || diskPath.has(meta.id))) {
-      const text = typeof fileBytes === 'string';
-      let path = diskPath.get(meta.id);
-      diskPath.delete(meta.id);
+      const text = typeof fileBytes === 'string' || (!fileBytes && meta.kind === 'html'); // (a web page is read back as text)
+      let path = diskPath.get(meta.id); // (forgotten only once it's saved below, or a scan in between would take the file for a new one)
       if (!path) {
         const old = await tx(['files'], 'readonly', (t) => t.objectStore('files').get(meta.id));
         if (old?.path) { path = old.path; await writeBytes(path, fileBytes); } // a newer version: same file, new contents
@@ -84,12 +83,13 @@ export const store = {
       }
       rec = { id: meta.id, path, text };
     }
-    return tx(['docs', 'texts', 'files'], 'readwrite', (t) => {
+    const done = tx(['docs', 'texts', 'files'], 'readwrite', (t) => {
       t.objectStore('docs').put(meta);
       // the iPhone keeps page text in its own database (S.texts writes it there), not in this one
       if (!nativeIndex) t.objectStore('texts').put({ id: meta.id, pages });
       if (rec) t.objectStore('files').put(rec);
     });
+    return done.finally(() => { if (rec && diskPath.get(meta.id) === rec.path) diskPath.delete(meta.id); });
   },
   /** id -> path of every document kept as a file in the library folder (iPhone app). */
   async paths() {

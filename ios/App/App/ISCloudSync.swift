@@ -1,12 +1,11 @@
 import Foundation
 import UIKit
 import BackgroundTasks
-import SQLite3
 
 /// iCloud sync, done by the app itself rather than by the web page.
 ///
 /// With iCloud sync on, the library simply is iCloud Drive › Findly. Every device that adds a document also leaves
-/// the text it read from it next to it (.findly/index/<name>.json). A device that's new to a document doesn't read
+/// the text it read from it next to it (.findly/index/<name>.<size>.json). A device that's new to a document doesn't read
 /// the PDF at all: it takes that small text file straight into its search database here, natively, one document at
 /// a time, and hands the page a short list of what's ready. Nothing big crosses into the web page, nothing is
 /// copied, and none of it waits for the PDFs themselves (they come down from iCloud on their own, and a page that's
@@ -26,7 +25,8 @@ final class ISCloudSync: NSObject {
     static let sideDir = ".findly/index/"
     static let stateFile = ".findly/library.json"
 
-    struct Entry { var path: String; var url: URL; var size: Int; var here: Bool; var mtime: Double }
+    // (stale: a copy is on this device, but iCloud has a newer one that hasn't come down yet)
+    struct Entry { var path: String; var url: URL; var size: Int; var here: Bool; var mtime: Double; var stale = false }
 
     private let fm = FileManager.default
     private let work = DispatchQueue(label: "findly.cloudsync", qos: .utility)
@@ -34,7 +34,7 @@ final class ISCloudSync: NSObject {
 
     // iCloud Drive › Findly (nil until found, or when iCloud Drive is off)
     private var _docs: URL?
-    private var looked = false
+    private var lookedAt: Date?
     var docsURL: URL? { lock.lock(); defer { lock.unlock() }; return _docs }
 
     var cloudOn: Bool { UserDefaults.standard.bool(forKey: Self.cloudKey) && docsURL != nil }
@@ -47,10 +47,11 @@ final class ISCloudSync: NSObject {
 
     // MARK: finding iCloud Drive › Findly
 
-    /// Looks up the iCloud container once (this can take a moment: never on the main thread).
+    /// Looks up the iCloud container (this can take a moment: never on the main thread). Once it's found, that's it;
+    /// if it isn't (iCloud can take a while after a restart, or be turned on later), it's looked for again after a bit.
     func findContainer() {
         lock.lock()
-        if looked { lock.unlock(); return }
+        if _docs != nil || (lookedAt.map { Date().timeIntervalSince($0) < 15 } ?? false) { lock.unlock(); return }
         lock.unlock()
         var found: URL?
         if let c = fm.url(forUbiquityContainerIdentifier: nil) {
@@ -58,7 +59,7 @@ final class ISCloudSync: NSObject {
             try? fm.createDirectory(at: d, withIntermediateDirectories: true)
             found = d
         }
-        lock.lock(); _docs = found; looked = true; lock.unlock()
+        lock.lock(); if _docs == nil { _docs = found }; lookedAt = Date(); lock.unlock()
     }
 
     // MARK: what iCloud knows is in the folder (on this device or not)
@@ -100,10 +101,12 @@ final class ISCloudSync: NSObject {
             if (item.value(forAttribute: NSMetadataItemContentTypeKey) as? String) == "public.folder" { continue }
             guard let path = rel(url, root) else { continue }
             let size = (item.value(forAttribute: NSMetadataItemFSSizeKey) as? NSNumber)?.intValue ?? 0
-            let here = (item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String) == NSMetadataUbiquitousItemDownloadingStatusCurrent
-            let date = (item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date) ?? Date()
-            out[path] = Entry(path: path, url: url, size: size, here: here, mtime: date.timeIntervalSince1970 * 1000)
-            var h = Hasher(); h.combine(path); h.combine(size); h.combine(here)
+            let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
+            let here = status == NSMetadataUbiquitousItemDownloadingStatusCurrent
+            let date = (item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date)?.timeIntervalSince1970 ?? 0
+            out[path] = Entry(path: path, url: url, size: size, here: here, mtime: date * 1000, stale: status == NSMetadataUbiquitousItemDownloadingStatusDownloaded)
+            // (with its date: moving a document in the library can leave the library file exactly the same size)
+            var h = Hasher(); h.combine(path); h.combine(size); h.combine(here); h.combine(Int(date))
             sig = sig &+ h.finalize()
         }
         let stillGathering = q.isGathering
@@ -122,11 +125,16 @@ final class ISCloudSync: NSObject {
         }
     }
 
+    // files this app has just deleted or moved away: iCloud's own list still has them for a few seconds
+    private var left: [String: Date] = [:] // (under lock)
+    func noteGone(_ path: String) { lock.lock(); snap[path] = nil; left[path] = Date(); lock.unlock() }
+
     /// Everything in the folder: what iCloud reports plus what's on disk (whichever knows more).
     func entries() -> (items: [String: Entry], gathering: Bool) {
         guard let root = docsURL else { return ([:], false) }
         lock.lock()
-        var all = snap
+        left = left.filter { Date().timeIntervalSince($0.value) < 60 }
+        var all = snap.filter { left[$0.key] == nil }
         let g = watching && gathering
         lock.unlock()
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey, .isDirectoryKey]
@@ -146,7 +154,7 @@ final class ISCloudSync: NSObject {
             guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true, let path = rel(url, root) else { continue }
             let here = v.isUbiquitousItem != true || v.ubiquitousItemDownloadingStatus == .current
             if let known = all[path], known.here || !here { continue }
-            all[path] = Entry(path: path, url: url, size: v.fileSize ?? 0, here: here, mtime: (v.contentModificationDate ?? Date()).timeIntervalSince1970 * 1000)
+            all[path] = Entry(path: path, url: url, size: v.fileSize ?? 0, here: here, mtime: (v.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000, stale: v.ubiquitousItemDownloadingStatus == .downloaded)
         }
         return (all, g)
     }
@@ -175,15 +183,36 @@ final class ISCloudSync: NSObject {
         }
         var p = url.standardizedFileURL.path
         if p.hasPrefix("/private/var/") { p = String(p.dropFirst(8)) }
-        return p.hasPrefix(base!) ? String(p.dropFirst(base!.count)) : nil
+        // (accented names written one way: a name typed on one device can come back from another taken apart into
+        // letter and accent, and the page would take it for a different file)
+        return p.hasPrefix(base!) ? String(p.dropFirst(base!.count)).precomposedStringWithCanonicalMapping : nil
     }
 
-    /// The text file another device left for a document (same naming as the page's sideKey()).
-    static func sideKey(_ name: String) -> String {
+    /// A name safe to use for a file (same as the page's safeName()).
+    static func safeName(_ name: String) -> String {
         let bad = CharacterSet(charactersIn: "\\/:*?\"<>|").union(CharacterSet(charactersIn: Unicode.Scalar(UInt8(0))...Unicode.Scalar(UInt8(0x1f))))
         var safe = String.UnicodeScalarView()
         for u in name.unicodeScalars { safe.append(bad.contains(u) ? Unicode.Scalar(UInt8(0x2d)) : u) }
-        return sideDir + String(safe) + ".json"
+        return String(safe)
+    }
+    /// The text file for a document (same naming as the page's sideKey()). The size is part of it: documents of the
+    /// same name in different folders ("Chapter 1.pdf") each have their own, and so does each edition.
+    static func sideKey(_ name: String, _ size: Int) -> String {
+        var safe = safeName(name.precomposedStringWithCanonicalMapping)
+        if safe.utf8.count > 200 { // (a file name can only be so long)
+            var h: UInt32 = 0x811C_9DC5
+            for b in safe.utf8 { h = (h ^ UInt32(b)) &* 0x0100_0193 }
+            var short = String.UnicodeScalarView()
+            short.append(contentsOf: safe.unicodeScalars.prefix(40))
+            safe = String(short) + "~" + String(h, radix: 16)
+        }
+        return "\(sideDir)\(safe).\(size).json"
+    }
+    /// How older versions named it: by the document's name alone.
+    static func oldSideKey(_ name: String) -> String { sideDir + safeName(name) + ".json" }
+    private func side(_ doc: Entry, _ all: [String: Entry]) -> Entry? {
+        let name = (doc.path as NSString).lastPathComponent
+        return all[Self.sideKey(name, doc.size)] ?? all[Self.oldSideKey(name)]
     }
     static func isDocument(_ path: String) -> Bool {
         let parts = path.split(separator: "/").map(String.init)
@@ -204,6 +233,7 @@ final class ISCloudSync: NSObject {
     private let fileLock = NSLock()
     private var knownURL: URL { support.appendingPathComponent("findly-cloud-known.json") }
     private var inboxURL: URL { support.appendingPathComponent("findly-cloud-inbox.json") }
+    private var idsURL: URL { support.appendingPathComponent("findly-cloud-ids.json") }
     private var rejectedURL: URL { support.appendingPathComponent("findly-cloud-rejected.json") }
 
     private func readJSON<T>(_ url: URL, _ fallback: T) -> T {
@@ -214,9 +244,11 @@ final class ISCloudSync: NSObject {
         if let d = try? JSONSerialization.data(withJSONObject: v) { try? d.write(to: url, options: .atomic) }
     }
 
-    /// The paths the page has in its library (or is reading right now): never taken in twice.
-    func setKnown(_ paths: [String]) {
+    /// The paths the page has in its library (or is reading right now): never taken in twice. `ids`: documents it
+    /// knows but lost the text of (a phone set up from a backup): they come in again as the same documents.
+    func setKnown(_ paths: [String], ids: [String: String] = [:]) {
         fileLock.lock(); defer { fileLock.unlock() }
+        writeJSON(idsURL, ids)
         // (anything handed over but not listed yet stays known too)
         let inbox: [[String: Any]] = readJSON(inboxURL, [])
         writeJSON(knownURL, paths + inbox.compactMap { $0["path"] as? String })
@@ -250,8 +282,7 @@ final class ISCloudSync: NSObject {
         fileLock.unlock()
         var out: [String] = []
         for (path, e) in all where Self.isDocument(path) {
-            let name = (path as NSString).lastPathComponent
-            guard let side = all[Self.sideKey(name)] else { continue }
+            guard let side = side(e, all) else { continue }
             if rejected[path] == Self.mark(e, side) { continue }
             out.append(path)
         }
@@ -264,7 +295,8 @@ final class ISCloudSync: NSObject {
     // MARK: taking documents in
 
     private var cancelled = false
-    private var askedDownload = Set<String>()
+    private var askedDownload: [String: Date] = [:]
+    private var stateAsked: Date?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid // main thread only
 
     private func endBackgroundTask() {
@@ -303,17 +335,24 @@ final class ISCloudSync: NSObject {
         fileLock.lock()
         let started = fm.fileExists(atPath: knownURL.path)
         let known = Set(readJSON(knownURL, [] as [String]))
-        let waiting = Set((readJSON(inboxURL, [] as [[String: Any]])).compactMap { $0["path"] as? String })
+        let inbox: [[String: Any]] = readJSON(inboxURL, [])
+        let waiting = Set(inbox.compactMap { $0["path"] as? String }), waitingIds = Set(inbox.compactMap { $0["id"] as? String })
+        let ids: [String: String] = readJSON(idsURL, [:])
         var rejected: [String: String] = readJSON(rejectedURL, [:])
         fileLock.unlock()
         guard started else { return false }
-        // the app went down while taking this document in last time: it's set aside (its half-written text
-        // removed) and the page reads it itself instead, so it can never take the app down on every start
+        // the app was closed while taking this document in last time: its half-written text goes, and it's tried
+        // again. If that happens twice, it's set aside and the page reads it itself instead, so it can never take
+        // the app down on every start (once can just be you closing the app)
         let cur: [String: String] = readJSON(currentURL, [:])
+        var tries: [String: Int] = [:]
         if let path = cur["path"] {
-            if let id = cur["id"] { deletePages(id) }
-            rejected[path] = cur["mark"] ?? ""
-            fileLock.lock(); writeJSON(rejectedURL, rejected); fileLock.unlock()
+            if let id = cur["id"], !waitingIds.contains(id) { try? store.remove([id]) }
+            let n = (Int(cur["tries"] ?? "") ?? 0) + 1
+            if n >= 2 {
+                rejected[path] = cur["mark"] ?? ""
+                fileLock.lock(); writeJSON(rejectedURL, rejected); fileLock.unlock()
+            } else { tries[path] = n }
             try? fm.removeItem(at: currentURL)
         }
         let (all, stillGathering) = entries()
@@ -322,19 +361,21 @@ final class ISCloudSync: NSObject {
         // the library's order and folders, as your other devices have them
         var state: [String: Any] = [:]
         if let s = all[Self.stateFile] {
-            if s.here {
+            settleConflicts(s.url)
+            if !s.here { try? fm.startDownloadingUbiquitousItem(at: s.url) }
+            if s.here || s.stale { // (the copy from a moment ago will do until the newest is down)
                 state = (try? Data(contentsOf: s.url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             } else {
-                // it's tiny and decides the order: wait for it
-                try? fm.startDownloadingUbiquitousItem(at: s.url)
-                return true
+                // it's tiny and decides the order: wait for it, but not for ever
+                if stateAsked == nil { stateAsked = Date() }
+                if Date().timeIntervalSince(stateAsked!) < 20 { again(in: 6); return true }
             }
         }
         let placed = state["docs"] as? [String: [String: Any]] ?? [:]
 
         var todo: [(doc: Entry, side: Entry)] = []
         for (path, e) in all where Self.isDocument(path) && !known.contains(path) && !waiting.contains(path) {
-            guard let side = all[Self.sideKey((path as NSString).lastPathComponent)] else { continue }
+            guard let side = side(e, all) else { continue }
             if rejected[path] == Self.mark(e, side) { continue }
             if !side.here { // the text file is on its way: asked for now, taken in when it's here
                 try? fm.startDownloadingUbiquitousItem(at: side.url)
@@ -355,8 +396,12 @@ final class ISCloudSync: NSObject {
         if total > 0 { progress(["done": 0, "total": total]) }
         for job in todo {
             if cancelled { return true }
-            let id = UUID().uuidString.lowercased()
-            writeJSON(currentURL, ["path": job.doc.path, "id": id, "mark": Self.mark(job.doc, job.side)])
+            fileLock.lock()
+            let taken = (readJSON(knownURL, [] as [String])).contains(job.doc.path) // (the page has started on it itself meanwhile)
+            fileLock.unlock()
+            if taken { continue }
+            let id = ids[job.doc.path] ?? UUID().uuidString.lowercased()
+            writeJSON(currentURL, ["path": job.doc.path, "id": id, "mark": Self.mark(job.doc, job.side), "tries": String(tries[job.doc.path] ?? 0)])
             defer { try? fm.removeItem(at: currentURL) }
             autoreleasepool {
                 switch ingest(job.side.url, id: id, doc: job.doc, placed: placed[job.doc.path]) {
@@ -378,11 +423,31 @@ final class ISCloudSync: NSObject {
 
         // the documents themselves come down from iCloud in the background (iOS does that even while Findly is
         // closed); pages opened before theirs has arrived fetch it there and then
-        for (path, e) in all where !e.here && Self.isDocument(path) && !askedDownload.contains(path) {
-            askedDownload.insert(path)
+        // (asked for again after a while: one that failed, on a bad connection say, was never asked for twice)
+        for (path, e) in all where !e.here && Self.isDocument(path) && (askedDownload[path].map { Date().timeIntervalSince($0) > 900 } ?? true) {
+            askedDownload[path] = Date()
             try? fm.startDownloadingUbiquitousItem(at: e.url)
         }
         return more
+    }
+
+    private var agains = false // (under lock)
+    private func again(in s: Double) {
+        lock.lock(); let due = agains; agains = true; lock.unlock()
+        if due { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + s) { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock(); self.agains = false; self.lock.unlock()
+            self.kick()
+        }
+    }
+
+    /// Two devices saved the library file at the same moment: iCloud keeps one and sets the other aside. Nothing is
+    /// lost (each device puts its own later changes back, see libstate.js), so the one set aside can go.
+    private func settleConflicts(_ url: URL) {
+        guard let others = NSFileVersion.unresolvedConflictVersionsOfItem(at: url), !others.isEmpty else { return }
+        for v in others { v.isResolved = true }
+        try? NSFileVersion.removeOtherVersionsOfItem(at: url)
     }
 
     private func progress(_ d: [String: Any]) {
@@ -430,11 +495,11 @@ final class ISCloudSync: NSObject {
         var inStr = false, esc = false, ended = false
         func flush() {
             guard !batch.isEmpty, !failed else { return }
-            if putPages(id, batch, start: saved) { saved += batch.count } else { failed = true }
+            if (try? store.put(id, batch, start: saved == 0 ? nil : saved)) != nil { saved += batch.count } else { failed = true }
             batch.removeAll(keepingCapacity: true)
         }
         func emit() {
-            guard let t = (try? JSONSerialization.jsonObject(with: tok, options: .fragmentsAllowed)) as? String else { failed = true; bad = true; return }
+            guard let t = Self.string(tok) else { failed = true; bad = true; return }
             lens.append(t.utf16.count)
             if opening.isEmpty && lens.count <= 4 && !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { opening = String(t.prefix(1200)) }
             batch.append(t)
@@ -465,7 +530,7 @@ final class ISCloudSync: NSObject {
         feed(rest)
         rest = Data()
         while !ended && !failed {
-            if cancelled { deletePages(id); return .later }
+            if cancelled { try? store.remove([id]); return .later }
             var more = false
             autoreleasepool {
                 if let chunk = try? h.read(upToCount: 1 << 20), !chunk.isEmpty { feed(chunk); more = true }
@@ -474,7 +539,7 @@ final class ISCloudSync: NSObject {
         }
         flush()
         if failed || !ended || lens.isEmpty {
-            deletePages(id)
+            try? store.remove([id])
             // (the database being busy is tried again next time; text that can't be read never will be)
             return failed && !bad ? .later : .unusable
         }
@@ -498,65 +563,100 @@ final class ISCloudSync: NSObject {
         return v
     }
 
-    // MARK: the search database (the same file ISIndexPlugin uses; WAL lets both connections work)
-
-    private var db: OpaquePointer?
-    private var fts = false
-    private let TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-    private func openDB() -> Bool {
-        if db != nil { return true }
-        let url = support.appendingPathComponent("findly-text.sqlite")
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            sqlite3_close(db); db = nil; return false
-        }
-        sqlite3_busy_timeout(db, 15000)
-        sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil)
-        sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS pages(id INTEGER PRIMARY KEY, doc TEXT NOT NULL, n INTEGER NOT NULL, text TEXT NOT NULL);", nil, nil, nil)
-        sqlite3_exec(db, "CREATE UNIQUE INDEX IF NOT EXISTS pages_doc ON pages(doc, n);", nil, nil, nil)
-        fts = sqlite3_exec(db, "CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='pages', content_rowid='id', tokenize='trigram');", nil, nil, nil) == SQLITE_OK
-        return true
+    /// A JSON string. Text from a PDF can hold half of a two-part character (an emoji cut in two): JSON readers here
+    /// refuse the whole string over it, and the document with it, so the half is replaced.
+    static func string(_ d: Data) -> String? {
+        if let t = (try? JSONSerialization.jsonObject(with: d, options: .fragmentsAllowed)) as? String { return t }
+        let hi = "\\\\u[dD][89abAB][0-9a-fA-F]{2}", lo = "\\\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+        let fixed = String(decoding: d, as: UTF8.self).replacingOccurrences(of: "\(hi)(?!\(lo))|(?<!\(hi))\(lo)", with: "\u{FFFD}", options: .regularExpression)
+        return (try? JSONSerialization.jsonObject(with: Data(fixed.utf8), options: .fragmentsAllowed)) as? String
     }
 
-    private func deletePages(_ id: String) {
-        guard openDB() else { return }
-        sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
-        var st: OpaquePointer?
-        if fts, sqlite3_prepare_v2(db, "INSERT INTO fts(fts, rowid, text) SELECT 'delete', id, text FROM pages WHERE doc = ?", -1, &st, nil) == SQLITE_OK {
-            sqlite3_bind_text(st, 1, id, -1, TRANSIENT); sqlite3_step(st)
+    // MARK: sharing the text read here
+
+    private let store = ISTextStore.shared
+    private let shareQ = DispatchQueue(label: "findly.cloudshare", qos: .utility)
+
+    /// Leaves the text of a document read on this device for the others, straight from the search database, a page at
+    /// a time (it used to be put together in the web page: a whole FAR/AIM at once was enough to have iOS stop the app).
+    /// → whether it was needed.
+    func share(id: String, name: String, size: Int, meta: [String: Any], _ done: @escaping (Bool, Error?) -> Void) {
+        shareQ.async {
+            guard self.cloudOn, let root = self.docsURL else { return done(false, nil) }
+            let all = self.entries().items
+            if all[Self.sideKey(name, size)] != nil { return done(false, nil) }
+            // (one from an older version, for this very file, does as well)
+            if let old = all[Self.oldSideKey(name)], old.here, self.sideSize(old.url) == size { return done(false, nil) }
+            let tmp = self.fm.temporaryDirectory.appendingPathComponent("side-\(id).json")
+            defer { try? self.fm.removeItem(at: tmp) }
+            do {
+                self.fm.createFile(atPath: tmp.path, contents: nil)
+                let h = try FileHandle(forWritingTo: tmp)
+                defer { try? h.close() }
+                var head = try JSONSerialization.data(withJSONObject: ["v": 1, "name": name, "size": size, "meta": meta] as [String: Any])
+                head.removeLast() // the closing brace: the pages go in before it
+                head.append(Data(",\"pages\":[".utf8))
+                var buf = head
+                var n = 0
+                var failed: Error?
+                try self.store.eachPage(id) { t in
+                    do {
+                        if n > 0 { buf.append(0x2C) }
+                        buf.append(try JSONSerialization.data(withJSONObject: t, options: .fragmentsAllowed))
+                        n += 1
+                        if buf.count > 1 << 20 { try h.write(contentsOf: buf); buf.removeAll(keepingCapacity: true) }
+                        return true
+                    } catch { failed = error; return false }
+                }
+                if let e = failed { throw e }
+                if n == 0 { return done(false, nil) }
+                buf.append(Data("]}".utf8))
+                try h.write(contentsOf: buf)
+                try h.close()
+                try Self.place(tmp, at: root.appendingPathComponent(Self.sideKey(name, size)))
+                done(true, nil)
+            } catch { done(false, error) }
         }
-        sqlite3_finalize(st); st = nil
-        if sqlite3_prepare_v2(db, "DELETE FROM pages WHERE doc = ?", -1, &st, nil) == SQLITE_OK {
-            sqlite3_bind_text(st, 1, id, -1, TRANSIENT); sqlite3_step(st)
-        }
-        sqlite3_finalize(st)
-        sqlite3_exec(db, "COMMIT", nil, nil, nil)
+    }
+    /// The size of the document a text file was made from (it's near the start of the file).
+    private func sideSize(_ url: URL) -> Int? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        guard let d = try? h.read(upToCount: 4096) else { return nil }
+        let t = String(decoding: d, as: UTF8.self)
+        guard let r = t.range(of: "\"size\":[0-9]+", options: .regularExpression) else { return nil }
+        return Int(t[r].dropFirst(7))
     }
 
-    private func putPages(_ id: String, _ pages: [String], start: Int = 0) -> Bool {
-        guard openDB() else { return false }
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return false }
-        var ins: OpaquePointer?, fins: OpaquePointer?
-        sqlite3_prepare_v2(db, "INSERT INTO pages(doc, n, text) VALUES(?, ?, ?)", -1, &ins, nil)
-        if fts { sqlite3_prepare_v2(db, "INSERT INTO fts(rowid, text) VALUES(?, ?)", -1, &fins, nil) }
-        var ok = ins != nil
-        for (i, t) in pages.enumerated() where ok {
-            sqlite3_bind_text(ins, 1, id, -1, TRANSIENT)
-            sqlite3_bind_int(ins, 2, Int32(start + i))
-            sqlite3_bind_text(ins, 3, t, -1, TRANSIENT)
-            ok = sqlite3_step(ins) == SQLITE_DONE
-            sqlite3_reset(ins)
-            if ok, let f = fins {
-                sqlite3_bind_int64(f, 1, sqlite3_last_insert_rowid(db))
-                sqlite3_bind_text(f, 2, t, -1, TRANSIENT)
-                ok = sqlite3_step(f) == SQLITE_DONE
-                sqlite3_reset(f)
-            }
+    /// Puts a finished file in its place in one step. (Written there piece by piece, iCloud would start sending it
+    /// half done, and your other devices would get a broken document.)
+    static func place(_ tmp: URL, at dest: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var err: NSError?, failed: Error?
+        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: dest, options: .forReplacing, error: &err) { u in
+            do {
+                // (a rename takes the old one's place in a single step: there's never a moment without a file there, which
+                // iCloud would pass on to your other devices as a deletion)
+                if rename(tmp.path, u.path) == 0 { return }
+                if fm.fileExists(atPath: u.path) { try fm.removeItem(at: u) }
+                try fm.moveItem(at: tmp, to: u)
+            } catch { failed = error }
         }
-        sqlite3_finalize(ins)
-        if let f = fins { sqlite3_finalize(f) }
-        sqlite3_exec(db, ok ? "COMMIT" : "ROLLBACK", nil, nil, nil)
-        return ok
+        if let e = failed ?? err { throw e }
+    }
+
+    /// Text in the search database that belongs to no document any more (the app was closed at a bad moment): removed,
+    /// unless it's of a document on its way to the page. `ids` are the ones the page doesn't know.
+    func sweep(_ ids: [String]) {
+        // (which ones are on their way is settled right now: the page takes them in a moment later, and by the time the
+        // sync has finished what it's doing they'd look like nobody's)
+        fileLock.lock()
+        var keep = Set((readJSON(inboxURL, [] as [[String: Any]])).compactMap { $0["id"] as? String })
+        fileLock.unlock()
+        if let id = (readJSON(currentURL, [:] as [String: String]))["id"] { keep.insert(id) }
+        let gone = ids.filter { !keep.contains($0) }
+        if !gone.isEmpty { DispatchQueue.global(qos: .utility).async { try? self.store.remove(gone) } }
     }
 
     // MARK: in the background
@@ -661,7 +761,7 @@ final class ISCloudSync: NSObject {
     private func documents(in root: URL) -> [String: (url: URL, size: Int, here: Bool)] {
         var out: [String: (url: URL, size: Int, here: Bool)] = [:]
         let base = canon(root) + "/"
-        let relOf = { (u: URL) -> String? in let p = self.canon(u); return p.hasPrefix(base) ? String(p.dropFirst(base.count)) : nil }
+        let relOf = { (u: URL) -> String? in let p = self.canon(u); return p.hasPrefix(base) ? String(p.dropFirst(base.count)).precomposedStringWithCanonicalMapping : nil }
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey, .isDirectoryKey]
         guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsPackageDescendants]) else { return out }
         for case let url as URL in walk {
@@ -675,13 +775,13 @@ final class ISCloudSync: NSObject {
                 continue
             }
             guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true, let r = relOf(url) else { continue }
-            if r == "Put documents here.txt" { continue }
+            if r == "Put documents here.txt" || r.hasPrefix("Backups/") { continue } // (a backup stays where it was made)
             out[r] = (url, v.fileSize ?? 0, v.isUbiquitousItem != true || v.ubiquitousItemDownloadingStatus == .current)
         }
         // iCloud also knows about files this device hasn't seen yet
         if canon(root) == docsURL.map({ canon($0) }) {
             lock.lock(); let known = snap; lock.unlock()
-            for (r, e) in known where out[r] == nil && !r.hasPrefix(".") && !r.contains("/.") && !r.hasPrefix("Inbox/") {
+            for (r, e) in known where out[r] == nil && !r.hasPrefix(".") && !r.contains("/.") && !r.hasPrefix("Inbox/") && !r.hasPrefix("Backups/") {
                 out[r] = (e.url, e.size, e.here)
             }
         }

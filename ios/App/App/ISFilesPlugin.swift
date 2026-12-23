@@ -31,6 +31,9 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "takeSynced", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setKnown", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "takeMoved", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "shareText", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "sweep", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "ready", returnType: CAPPluginReturnPromise),
     ]
 
     private let queue = DispatchQueue(label: "instantsearch.files", qos: .utility)
@@ -45,6 +48,7 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
     private var root: URL { cloudOn ? (sync.docsURL ?? local) : local }
 
     override public func load() {
+        _ = staging
         // make the folder show up in Files right away, with a note in it
         let readme = local.appendingPathComponent("Put documents here.txt")
         if !fm.fileExists(atPath: readme.path) {
@@ -102,15 +106,20 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
         return p
     }
     private func rel(_ url: URL) -> String {
-        let base = canon(root) + "/"
         let p = canon(url)
-        return p.hasPrefix(base) ? String(p.dropFirst(base.count)) : url.lastPathComponent
+        let base = [root, local].map { canon($0) + "/" }.first { p.hasPrefix($0) } ?? "/"
+        return (p.hasPrefix(base) ? String(p.dropFirst(base.count)) : url.lastPathComponent).precomposedStringWithCanonicalMapping
     }
+
+    /// Kept on this device even with iCloud on: a transfer being received, and backups (a couple of GB each, and the
+    /// library itself is in iCloud already).
+    private static func stays(_ path: String) -> Bool { path.hasPrefix(".transfer/") || path == "Backups" || path.hasPrefix("Backups/") }
 
     private func at(_ path: String) -> URL? {
         sync.findContainer()
-        let url = root.appendingPathComponent(path).standardizedFileURL
-        return url.path.hasPrefix(root.standardizedFileURL.path + "/") ? url : nil
+        let base = Self.stays(path) ? local : root
+        let url = base.appendingPathComponent(path).standardizedFileURL
+        return url.path.hasPrefix(base.standardizedFileURL.path + "/") ? url : nil
     }
 
     /// A name in the library folder that isn't taken yet: "Name.pdf", "Name 2.pdf"…
@@ -159,7 +168,7 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
                     let parts = path.split(separator: "/").map(String.init)
                     if parts.first == "Inbox" { continue }
                     if parts.enumerated().contains(where: { $0.element.hasPrefix(".") && !($0.offset == 0 && $0.element == ".findly") }) { continue }
-                    if e.here { files.append(["path": path, "size": e.size, "mtime": e.mtime]) }
+                    if e.here || (e.stale && path == ISCloudSync.stateFile) { files.append(["path": path, "size": e.size, "mtime": e.mtime]) }
                     else { waiting.append(path); sizes[path] = e.size }
                 }
                 return ["files": files, "pending": waiting.count + (gathering ? 1 : 0), "waiting": waiting, "waitingSizes": sizes,
@@ -212,6 +221,7 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.global(qos: .userInitiated).async {
             self.sync.findContainer()
             self.sync.applyDefault()
+            if self.cloudOn { DispatchQueue.main.async { self.sync.watch() } } // (iCloud may only have been found just now)
             var r: [String: Any] = ["available": self.sync.docsURL != nil, "on": self.cloudOn, "background": self.sync.backgroundOn]
             if let s = self.sync.switching { r["switching"] = s }
             call.resolve(r)
@@ -256,27 +266,74 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// { paths } — every document file the page has (or is reading): never taken in a second time.
     @objc func setKnown(_ call: CAPPluginCall) {
-        sync.setKnown(call.getArray("paths", String.self) ?? [])
+        let ids = (call.getObject("ids") ?? [:]).compactMapValues { $0 as? String }
+        sync.setKnown(call.getArray("paths", String.self) ?? [], ids: ids)
         call.resolve()
     }
 
-    /// Writes base64 data to a path in the library, in pieces (append) so big files never cross the bridge at once.
+    /// { id, name, size, meta } — leaves the text read from a document here for your other devices (see ISCloudSync).
+    @objc func shareText(_ call: CAPPluginCall) {
+        guard let id = call.getString("id"), let name = call.getString("name") else { return call.reject("no document") }
+        sync.share(id: id, name: name, size: call.getInt("size") ?? 0, meta: (ISCloudSync.clean(call.getObject("meta") ?? [:]) as? [String: Any]) ?? [:]) { did, err in
+            if let err = err { call.reject(err.localizedDescription) } else { call.resolve(["shared": did]) }
+        }
+    }
+
+    /// { ids } — text the page has no document for (left behind when the app was closed at a bad moment).
+    @objc func sweep(_ call: CAPPluginCall) {
+        sync.sweep(call.getArray("ids", String.self) ?? [])
+        call.resolve()
+    }
+
+    /// { path } — once the file is on this device: one still in iCloud is asked for and waited for (not for ever).
+    /// Opening it straight away would hold up every other page being drawn until it arrived.
+    @objc func ready(_ call: CAPPluginCall) {
+        guard let path = call.getString("path"), let url = at(path) else { return call.reject("bad path") }
+        let until = Date().addingTimeInterval(25)
+        func look() {
+            var u = url
+            u.removeAllCachedResourceValues()
+            let v = try? u.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            let there = self.fm.fileExists(atPath: u.path)
+            if there && (v?.isUbiquitousItem != true || v?.ubiquitousItemDownloadingStatus != .notDownloaded) { return call.resolve(["here": true]) }
+            if !there && !self.cloudOn { return call.reject("the file is missing from the Findly folder") }
+            try? self.fm.startDownloadingUbiquitousItem(at: url)
+            if Date() > until { return call.reject("still coming from iCloud") }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) { look() }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { look() }
+    }
+
+    /// Writes base64 data to a path in the library, in pieces so big files never cross the bridge at once: the first
+    /// with append false, the last with last true. The file is put together elsewhere and only appears in the library
+    /// once it's whole, so iCloud never sends your other devices half a document.
+    private lazy var staging: URL = {
+        let d = fm.temporaryDirectory.appendingPathComponent("writing", isDirectory: true)
+        try? fm.removeItem(at: d) // (anything a closed app never finished)
+        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
     @objc func write(_ call: CAPPluginCall) {
         guard let path = call.getString("path"), let url = at(path) else { return call.reject("bad path") }
         let append = call.getBool("append") ?? false
+        let last = call.getBool("last") ?? !append
         let b64 = call.getString("data") ?? ""
         run(call) {
             guard let data = Data(base64Encoded: b64) else { throw NSError(domain: "ISFiles", code: 1, userInfo: [NSLocalizedDescriptionKey: "bad data"]) }
-            try self.fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if append, self.fm.fileExists(atPath: url.path) {
-                let h = try FileHandle(forWritingTo: url)
+            let direct = path.hasPrefix(".transfer/")
+            let to = direct ? url : self.staging.appendingPathComponent(Data(path.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_").suffix(180) + ".part")
+            if direct { try self.fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) }
+            if append {
+                guard self.fm.fileExists(atPath: to.path) else { throw NSError(domain: "ISFiles", code: 5, userInfo: [NSLocalizedDescriptionKey: "the file was interrupted"]) }
+                let h = try FileHandle(forWritingTo: to)
                 defer { try? h.close() }
                 try h.seekToEnd()
                 try h.write(contentsOf: data)
             } else {
-                try data.write(to: url)
+                try data.write(to: to)
             }
-            return ["path": self.rel(url)]
+            if last && !direct { try ISCloudSync.place(to, at: url) }
+            return ["path": direct ? path : self.rel(url)]
         }
     }
 
@@ -292,7 +349,12 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func remove(_ call: CAPPluginCall) {
         guard let path = call.getString("path"), let url = at(path) else { return call.reject("bad path") }
         run(call) {
-            if self.fm.fileExists(atPath: url.path) { try self.fm.removeItem(at: url) }
+            if self.fm.fileExists(atPath: url.path) { try self.fm.removeItem(at: url) } else if self.cloudOn {
+                // in iCloud but not on this device: older iOS keeps a small stand-in for it, newer ones know it by name
+                let stub = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+                if self.fm.fileExists(atPath: stub.path) { try self.fm.removeItem(at: stub) } else { try? self.fm.removeItem(at: url) }
+            }
+            if self.cloudOn { self.sync.noteGone(path) }
             return [:]
         }
     }
@@ -302,6 +364,7 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
         run(call) {
             let dest = self.free(name, in: src.deletingLastPathComponent())
             try self.fm.moveItem(at: src, to: dest)
+            if self.cloudOn { self.sync.noteGone(from) }
             return ["path": self.rel(dest)]
         }
     }
@@ -319,6 +382,7 @@ public class ISFilesPlugin: CAPPlugin, CAPBridgedPlugin {
             try self.fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let dest = self.free(src.lastPathComponent, in: dir)
             try self.fm.moveItem(at: src, to: dest)
+            if self.cloudOn { self.sync.noteGone(from) }
             var up = src.deletingLastPathComponent().standardizedFileURL
             while up.path != top && up.path.hasPrefix(top + "/") {
                 let left = (try? self.fm.contentsOfDirectory(atPath: up.path))?.filter { $0 != ".DS_Store" } ?? ["?"]
@@ -477,7 +541,10 @@ extension ISFilesPlugin: UIDocumentPickerDelegate {
                             if a != nil && a == b { return } // already in the library
                             dest = self.free(name, in: dir)
                         }
-                        copied = (try? self.fm.copyItem(at: src, to: dest)) != nil
+                        // (copied aside, then put in place whole: iCloud never sees half of it)
+                        let tmp = self.staging.appendingPathComponent(UUID().uuidString)
+                        if (try? self.fm.copyItem(at: src, to: tmp)) != nil { copied = (try? ISCloudSync.place(tmp, at: dest)) != nil }
+                        try? self.fm.removeItem(at: tmp)
                     }
                     self.announce(["done": i + 1, "total": total, "name": name, "path": copied ? self.rel(dest) : ""])
                 }

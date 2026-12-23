@@ -1,7 +1,8 @@
 import { compile, MODES, inWhere, WHERE } from './search.js';
 import { store, stuckStorage, setDiskPath, getDiskPath, pendingDiskPaths } from './store.js';
-import { isNative, platform, hasLiveText, Files, Link, listFiles, readFileObj, recognize, writeBytes, readBytes, nativePdf, drawPage, forgetPages, pdfRange, nativeIndex, Index, readResultFile, cloudStatus, setCloud, listAll, syncNow, takeSynced, setKnown, setBackgroundSync, libraryMoved, takeMoved, pickLibraryFolder, libraryFolder, revealLibrary, diskFile, ocrPage, pickNative } from './native.js';
+import { isNative, platform, hasLiveText, Files, Link, listFiles, readFileObj, recognize, writeBytes, readBytes, nativePdf, drawPage, forgetPages, pdfRange, nativeIndex, Index, readResultFile, cloudStatus, setCloud, listAll, syncNow, takeSynced, setKnown, setBackgroundSync, shareText, sweepTexts, whenHere, removeFile, libraryMoved, takeMoved, pickLibraryFolder, libraryFolder, revealLibrary, diskFile, ocrPage, pickNative } from './native.js';
 import { NativeTexts } from './texts.js';
+import { reconcile, readable, toFile } from './libstate.js';
 const b64 = (u8) => { let x = ''; for (let i = 0; i < u8.length; i += 0x8000) x += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(x); };
 import { readFile, kindOf, ACCEPT, paginate } from './ingest.js';
 import { detectLabels, cleanPdfLabels, fillChapterStarts } from './pagelabels.js';
@@ -130,9 +131,11 @@ class TextMap extends Map {
   flushed() { return Promise.resolve(); }
   detach(id) { const p = this.get(id); this.delete(id); return p; }
   attach(id, p) { this.set(id, p); }
-  set(k, v) { super.set(k, v); try { searchWorker?.postMessage({ t: 'set', id: k, pages: v }); } catch {} const d = S.docs.find((x) => x.id === k); if (d?.marks) sendMarks(d); return this; }
-  delete(k) { try { searchWorker?.postMessage({ t: 'del', id: k }); } catch {} return super.delete(k); }
-  clear() { try { searchWorker?.postMessage({ t: 'clear' }); } catch {} super.clear(); }
+  chars = 0; // how much text there is altogether
+  weigh(p) { let c = 0; for (let i = 0; i < (p?.length || 0); i++) c += p[i].length; return c; }
+  set(k, v) { this.chars += this.weigh(v) - this.weigh(this.get(k)); super.set(k, v); try { searchWorker?.postMessage({ t: 'set', id: k, pages: v }); } catch {} const d = S.docs.find((x) => x.id === k); if (d?.marks) sendMarks(d); return this; }
+  delete(k) { try { searchWorker?.postMessage({ t: 'del', id: k }); } catch {} this.chars -= this.weigh(this.get(k)); return super.delete(k); }
+  clear() { try { searchWorker?.postMessage({ t: 'clear' }); } catch {} this.chars = 0; super.clear(); }
 }
 const S = {
   docs: [],            // metadata, library order
@@ -154,7 +157,18 @@ const reader = makeView($('#reader'), 'reader');
 let active = results;
 
 const q = $('#q');
-const docById = (id) => S.docs.find((d) => d.id === id);
+// (asked for thousands of times while a big library loads: remembers where each document was last found)
+const docAt = new Map();
+const docById = (id) => {
+  if (id == null) return undefined;
+  const i = docAt.get(id);
+  if (i !== undefined && S.docs[i]?.id === id) return S.docs[i];
+  const k = S.docs.findIndex((d) => d.id === id);
+  if (k < 0) { docAt.delete(id); return undefined; }
+  if (docAt.size > S.docs.length * 2 + 100) docAt.clear();
+  docAt.set(id, k);
+  return S.docs[k];
+};
 const folderById = (id) => S.folders.find((f) => f.id === id);
 const folderOf = (d) => (d.folderId && folderById(d.folderId)) || null;
 // Library order: each folder's documents in folder order, then documents not in a folder.
@@ -288,6 +302,7 @@ function assign(v, list) {
   v.byKey = new Map(list.map((R) => [groupKey(R, R.doc), R]));
   v.info.clear();
   let h = 0;
+  list.forEach((R, i) => { R.i = i; });
   for (const R of list) {
     R.hitStart = h;
     for (const p of R.pages) { p.h0 = h; h += p.count; v.info.set(pkey(R.doc.id, p.n), p); }
@@ -298,11 +313,19 @@ function assign(v, list) {
 }
 
 // A page found by the worker: its hit count right away, its hit positions decoded only when something needs them.
-function workerPage(n, count, data, at) {
+// With no positions sent (a search with a huge number of hits), they're worked out from the page's text then.
+function workerPage(n, count, data, at, doc, m = S.matcher) {
   let ranges = null;
+  const where = prefs.where && prefs.where !== 'any' ? prefs.where : null;
   return {
     n, count,
     get ranges() {
+      if (!ranges && !data) {
+        const t = S.texts.peek(doc.id, n);
+        if (t === undefined) return []; // (its text isn't here yet: see fill, which fetches it first)
+        const r = m.match(t);
+        return (ranges = (where ? inWhere(r, doc.marks?.[n] || null, where) : r) || []);
+      }
       if (!ranges) { ranges = new Array(count); for (let i = 0; i < count; i++) { const j = (at + i) * 3; ranges[i] = [data[j], data[j + 1], data[j + 2]]; } }
       return ranges;
     },
@@ -310,11 +333,16 @@ function workerPage(n, count, data, at) {
 }
 let searchSeq = 0;
 const workerWaits = new Map();
+let workerDown = false;
+function dropWaits() { for (const [k, w] of workerWaits) { workerWaits.delete(k); w(null); } }
+// The worker gave out (the system stopped it for memory, say): search here instead, rather than wait for ever.
+searchWorker?.addEventListener('error', () => { workerDown = true; dropWaits(); document.body.classList.remove('searching'); runSearch({ keepScroll: true }); });
 searchWorker?.addEventListener('message', (e) => { const w = workerWaits.get(e.data.qid); if (w) { workerWaits.delete(e.data.qid); w(e.data.docs); } });
 // Searches the documents in the worker; resolves to the same shape as computeHits, or null if a newer search took over.
 function workerHits(docs) {
   const qid = ++searchSeq;
-  for (const [k, w] of workerWaits) { workerWaits.delete(k); w(null); } // older searches are moot
+  dropWaits(); // older searches are moot
+  const matcher = S.matcher;
   return new Promise((resolve) => {
     workerWaits.set(qid, (found) => {
       if (!found) return resolve(null);
@@ -322,7 +350,7 @@ function workerHits(docs) {
       resolve(found.map((f) => {
         let at = 0;
         const pages = [];
-        for (let i = 0; i < f.ns.length; i++) { pages.push(workerPage(f.ns[i], f.counts[i], f.data, at)); at += f.counts[i]; }
+        for (let i = 0; i < f.ns.length; i++) { pages.push(workerPage(f.ns[i], f.counts[i], f.data, at, byId.get(f.id), matcher)); at += f.counts[i]; }
         return { doc: byId.get(f.id), pages, hits: at };
       }).filter((R) => R.doc));
     });
@@ -336,32 +364,32 @@ async function nativeHits(docs) {
   const qid = ++searchSeq;
   const plan = S.matcher?.plan;
   if (!plan) return [];
+  const matcher = S.matcher;
+  const where = prefs.where && prefs.where !== 'any' ? prefs.where : null;
   let r;
-  try { r = await Index.search({ qid, ids: docs.map((d) => d.id), ...plan }); } catch (e) { if (qid === searchSeq) toast(`Search failed: ${e?.message || e}`); return qid === searchSeq ? [] : null; }
+  try { r = await Index.search({ qid, ids: docs.map((d) => d.id), all: !!where, ...plan }); } catch (e) { if (qid === searchSeq) toast(`Search failed: ${e?.message || e}`); return qid === searchSeq ? [] : null; }
   if (r.cancelled || qid !== searchSeq) return null;
   const buf = r.docs?.length ? new Int32Array(await readResultFile(r.path)) : new Int32Array(0);
   if (qid !== searchSeq) return null;
   const byId = new Map(docs.map((d) => [d.id, d]));
-  const where = prefs.where && prefs.where !== 'any' ? prefs.where : null;
   const list = [];
   let off = 0;
   for (const f of r.docs || []) {
     const k = f.pages, h = f.hits;
     const ns = buf.subarray(off, off + k); off += k;
     const counts = buf.subarray(off, off + k); off += k;
-    const data = buf.subarray(off, off + 3 * h); off += 3 * h;
+    const data = f.pos === false ? null : buf.subarray(off, off + 3 * h); if (data) off += 3 * h; // (no positions: too many hits, see workerPage)
     const doc = byId.get(f.id);
     if (!doc) continue;
     let pages = [];
     let at = 0;
-    for (let i = 0; i < k; i++) { pages.push(workerPage(ns[i], counts[i], data, at)); at += counts[i]; }
+    for (let i = 0; i < k; i++) { pages.push(workerPage(ns[i], counts[i], data, at, doc, matcher)); at += counts[i]; }
     if (where) pages = pages.map((p) => { const rr = inWhere(p.ranges, doc.marks?.[p.n] || null, where); return rr ? { n: p.n, ranges: rr, count: rr.length } : null; }).filter(Boolean);
     if (pages.length) list.push({ doc, pages, hits: pages.reduce((a, p) => a + p.count, 0) });
   }
   return list;
 }
 async function runSearchNative({ keepScroll = false } = {}) {
-  for (const [k, w] of workerWaits) { workerWaits.delete(k); w(null); }
   prepSearch();
   const scope = orderedDocs().filter(inScope);
   const rdoc = reader.docId && docById(reader.docId);
@@ -377,14 +405,14 @@ async function runSearchNative({ keepScroll = false } = {}) {
 }
 // One document's hits, for opening it to read: from the results when it's among them, otherwise searched.
 async function docHits(doc) {
-  if (!nativeIndex) return computeHits([doc]);
   if (!S.matcher) return [];
+  if (!nativeIndex && (results.dirty || document.body.classList.contains('searching'))) return computeHits([doc]);
   const mine = results.list.filter((R) => R.doc === doc);
   if (mine.length || inScope(doc)) {
     const pages = mine.flatMap((R) => R.pages).sort((a, b) => a.n - b.n);
     return pages.length ? [{ doc, pages, hits: pages.reduce((a, p) => a + p.count, 0) }] : [];
   }
-  return (await nativeHits([doc])) || [];
+  return nativeIndex ? (await nativeHits([doc])) || [] : computeHits([doc]);
 }
 
 function prepSearch() {
@@ -397,11 +425,11 @@ function prepSearch() {
 }
 // While typing: the matching runs in the worker, so the keyboard and the page stay smooth; only the newest
 // keystroke's results are shown.
-async function runSearchLive() {
-  if (nativeIndex) { runSearchNative(); return; }
-  if (!searchWorker) { runSearch(); return; }
+async function runSearchLive(opts = {}) {
+  if (nativeIndex) return runSearchNative(opts);
+  if (!searchWorker || workerDown) return runSearch(opts);
   prepSearch();
-  if (!S.matcher) { searchSeq++; runSearch(); return; }
+  if (!S.matcher) return runSearch({ ...opts, here: true });
   const scope = orderedDocs().filter(inScope);
   const rdoc = reader.docId && docById(reader.docId);
   const docs = rdoc && !scope.includes(rdoc) ? [...scope, rdoc] : scope;
@@ -410,19 +438,28 @@ async function runSearchLive() {
   if (!found) return; // a newer search is on its way
   document.body.classList.remove('searching');
   const inResults = new Set(scope);
-  showSearch(found.filter((R) => inResults.has(R.doc)), rdoc ? found.filter((R) => R.doc === rdoc) : null);
+  showSearch(found.filter((R) => inResults.has(R.doc)), rdoc ? found.filter((R) => R.doc === rdoc) : null, opts);
 }
 
-function runSearch({ keepScroll = false } = {}) {
+// Everything that changes the search or the library comes through here. A small library is searched on the spot; a
+// big one in the worker (or, in the app, by the phone's own database), so ticking a document or switching the
+// search type never freezes the page. Resolves once the results are shown (or a newer search took over).
+const SMALL = 1.5e6; // characters: a few hundred pages
+function runSearch({ keepScroll = false, here = false } = {}) {
+  clearTimeout(searchTimer); // (a search about to run from typing: this one covers it)
   if (nativeIndex) return runSearchNative({ keepScroll }); // in the app the search finishes a moment later
+  if (!here && searchWorker && !workerDown && S.texts.chars > SMALL) return runSearchLive({ keepScroll });
   searchSeq++; // anything the worker is still doing is out of date now
-  for (const [k, w] of workerWaits) { workerWaits.delete(k); w(null); }
+  dropWaits();
+  try { searchWorker?.postMessage({ t: 'stop', qid: searchSeq }); } catch {}
   document.body.classList.remove('searching');
   prepSearch();
   const rdoc = reader.docId && docById(reader.docId);
   showSearch(computeHits(orderedDocs().filter(inScope)), rdoc ? computeHits([rdoc]) : null, { keepScroll });
+  return Promise.resolve();
 }
 
+let stepWhenDone = 0; // Enter pressed while a search was still running
 function showSearch(list, readerList, { keepScroll = false } = {}) {
   sweepSoon(600); // size the pages above once things settle
   const before = { sig: resultsSig(), cur: results.cur, navY: results.navY, dirty: results.dirty, state: resultsState() };
@@ -443,6 +480,7 @@ function showSearch(list, readerList, { keepScroll = false } = {}) {
     else reader.dirty = true;
   }
   updateChrome();
+  if (stepWhenDone) { const d = stepWhenDone; stepWhenDone = 0; step(d); }
 }
 
 function resultsSig() {
@@ -456,8 +494,7 @@ function resultsState() {
 let searchTimer;
 function scheduleSearch() {
   clearTimeout(searchTimer);
-  let chars = 0;
-  for (const p of S.texts.values()) chars += p.length * 3000;
+  const chars = S.texts.chars || 0;
   // the search itself no longer holds up typing (it runs in a worker), so it can start almost at once
   searchTimer = setTimeout(searchWorker || nativeIndex ? runSearchLive : runSearch, searchWorker || nativeIndex ? 70 : chars > 6e6 ? 260 : 110);
 }
@@ -534,7 +571,7 @@ const WEB = 'web';
 const webMode = (doc, R) => doc.kind === 'html' && !R?.flat && pageMode(doc, 0) === 'original';
 const artFor = (v, docId, n) => {
   const find = () => v.pageEls.get(pkey(docId, n)) || v.pageEls.get(pkey(docId, WEB));
-  return find() || (v.pending ? (finishRender(v), find()) : null); // not drawn yet: finish the list first
+  return find() || (v.pending && drawPageOf(v, docId, n) ? find() || null : null); // not drawn yet: draw it now
 };
 function webR(v, doc) { return v.list.find((r) => r.doc.id === doc.id && !r.flat) || null; }
 function webHeadHtml(v, doc) {
@@ -642,7 +679,7 @@ function headHtml(v, doc, n, ctx, flat = false) {
   else if (info) badge = `<span class="phits" title="${plural(info.count, 'hit')}">${fmt(info.count)}</span>`;
   let rank = '';
   if (flat && !ctx) {
-    const i = v.list.findIndex((r) => r.flat && r.doc.id === doc.id && r.pages[0].n === n);
+    const i = v.byKey?.get(pkey(doc.id, n))?.i ?? -1;
     if (i >= 0) rank = `<span class="rank" title="Ranked ${fmt(i + 1)} by hits">${fmt(i + 1)}</span>`;
   }
   const lab = plabel(doc, n);
@@ -756,7 +793,9 @@ function fill(art) {
         if (fr && !r.trimmed) S.pageAspect = fr.offsetHeight / fr.offsetWidth || S.pageAspect;
       } catch (err) {
         if (token !== art._token) return;
-        body.innerHTML = `<p class="empty-page">${I.warn}<span>Couldn’t show the original page (${esc(err.message)}).</span></p>`;
+        const coming = /still coming from iCloud/.test(err.message);
+        body.innerHTML = `<p class="empty-page">${I.warn}<span>${coming ? 'This document is still coming from iCloud. It will show here as soon as it arrives.' : `Couldn’t show the original page (${esc(err.message)}).`}</span></p>`;
+        if (coming) setTimeout(() => { if (token === art._token && art.isConnected) refill(art), fill(art); }, 3000);
         swapped();
       }
       body.classList.remove('loading');
@@ -913,6 +952,7 @@ async function libPath(docId) {
 async function pdfSource(docId) {
   if (nativePdf) {
     const path = await libPath(docId);
+    if (path) await whenHere(path); // (still in iCloud: fetched now; if that takes too long the page says so, and tries again)
     if (path) try { return { range: await pdfRange(path) }; } catch {}
   }
   return store.file(docId);
@@ -2351,30 +2391,9 @@ function docHeadHtml(v, doc, R) {
 }
 
 function sectionEl(v, doc, R) {
-  const sec = el('section', 'doc-sec');
-  sec.dataset.doc = doc.id;
-  sec.dataset.key = groupKey(R, doc);
-  if (R?.flat) {
-    sec.classList.add('ranked');
-    const prev = v.list[v.list.indexOf(R) - 1];
-    if (prev?.doc.id === doc.id) sec.classList.add('same-doc'); // same document as the page above: no repeat of its name
-  }
-  sec.append(el('div', 'doc-head', docHeadHtml(v, doc, R)));
-  const pages = el('div', 'doc-pages');
-  const count = S.texts.get(doc.id)?.length || 0;
-  // Ranked pages from the same document that follow each other down the document share the pages between
-  // them: the upper one offers them, the lower one doesn't — so a page is never shown twice side by side.
-  let lo = -1, hi = count;
-  if (R?.flat) {
-    const i = v.list.indexOf(R);
-    const first = R.pages[0].n;
-    const prev = v.list[i - 1], next = v.list[i + 1];
-    if (prev?.flat && prev.doc.id === doc.id && prev.pages[0].n < first) lo = first - 1;
-    if (next?.flat && next.doc.id === doc.id && next.pages[0].n > first) hi = next.pages[0].n;
-  }
-  pages.append(...nodesBetween(v, doc, visiblePages(v, doc, R), lo, hi, R));
-  sec.append(pages);
-  return sec;
+  const j = sectionJob(v, doc, R);
+  j.pagesEl.append(...piece(v, j, j.vis, j.lo, j.hi));
+  return j.sec;
 }
 
 // Returns the drawn original pages (PDF canvases / HTML frames) so a rebuilt view can keep showing them
@@ -2400,54 +2419,207 @@ function clearView(v, { keep = false } = {}) {
 }
 
 // ---- drawing a long results list a screenful at a time ----
-// The first pages go in at once; the rest follow in small slices between frames, so typing and scrolling never
-// wait for thousands of pages to be built. Anything that needs a page that isn't drawn yet finishes the list first.
+// The first pages go in at once; the rest of an ordinary list follows in small slices between frames, so typing and
+// scrolling never wait for it. A very long one (a common word has tens of thousands of pages, and a card for each
+// took half a minute and most of a phone's memory) only ever has the pages around where you are: more are drawn as
+// you scroll either way, a spacer above and below stands in for the rest so the scroll bar is right, and going to a
+// page far away starts again from there.
+const WHOLE_LIST = 400; // up to this many pages, the whole list is drawn
 function sectionJob(v, doc, R) {
-  if (webMode(doc, R)) return { sec: sectionEl(v, doc, R), done: true };
   const sec = el('section', 'doc-sec');
   sec.dataset.doc = doc.id;
   sec.dataset.key = groupKey(R, doc);
   if (R?.flat) {
     sec.classList.add('ranked');
-    const prev = v.list[v.list.indexOf(R) - 1];
-    if (prev?.doc.id === doc.id) sec.classList.add('same-doc');
+    const prev = v.list[R.i - 1];
+    if (prev?.doc.id === doc.id) sec.classList.add('same-doc'); // same document as the page above: no repeat of its name
   }
   sec.append(el('div', 'doc-head', docHeadHtml(v, doc, R)));
   const pagesEl = el('div', 'doc-pages');
   sec.append(pagesEl);
-  const count = S.texts.get(doc.id)?.length || 0;
+  const count = S.texts.count(doc.id);
+  // Ranked pages from the same document that follow each other down the document share the pages between
+  // them: the upper one offers them, the lower one doesn't — so a page is never shown twice side by side.
   let lo = -1, hi = count;
   if (R?.flat) {
-    const i = v.list.indexOf(R);
     const first = R.pages[0].n;
-    const prev = v.list[i - 1], next = v.list[i + 1];
+    const prev = v.list[R.i - 1], next = v.list[R.i + 1];
     if (prev?.flat && prev.doc.id === doc.id && prev.pages[0].n < first) lo = first - 1;
     if (next?.flat && next.doc.id === doc.id && next.pages[0].n > first) hi = next.pages[0].n;
   }
-  const vis = visiblePages(v, doc, R).filter((n) => n > lo && n < hi);
-  return { sec, pagesEl, doc, R, vis, lo, hi, idx: 0, done: false };
+  const web = webMode(doc, R); // a web page is one card
+  const vis = web ? [0] : visiblePages(v, doc, R).filter((n) => n > lo && n < hi);
+  return { sec, pagesEl, doc, R, vis, lo, hi, web, from: 0, to: 0 }; // from..<to: which of its pages are drawn
 }
+// What's to be drawn: one entry per section, each made when it's reached.
+function planRender(v, sections) {
+  const before = [0]; // pages before each section
+  for (const { doc, R } of sections) {
+    const n = v.kind === 'reader' && !webMode(doc, R) ? S.texts.count(doc.id) : webMode(doc, R) ? 1 : R.pages.length + (v.revealed.get(groupKey(R, doc))?.size || 0);
+    before.push(before[before.length - 1] + Math.max(1, n));
+  }
+  const total = before[before.length - 1];
+  v.pending = { sections, jobs: [], before, total, lo: 0, hi: 0, whole: total <= WHOLE_LIST, avg: 0, up: null, down: null };
+  if (!v.pending.whole) {
+    v.pending.up = el('div', 'list-pad');
+    v.pending.down = el('div', 'list-pad');
+    v.root.append(v.pending.up, v.pending.down);
+  }
+}
+const jobAt = (v, i) => { const P = v.pending; return (P.jobs[i] ??= sectionJob(v, P.sections[i].doc, P.sections[i].R)); };
+const piece = (v, j, chunk, a, b) => (j.web ? (chunk.length ? [webEl(v, j.doc, j.R)] : []) : nodesBetween(v, j.doc, chunk, a, b, j.R));
+// the next pages down
 function renderSome(v, budget) {
   const P = v.pending;
   if (!P) return;
-  while (P.i < P.jobs.length && budget > 0) {
-    const j = P.jobs[P.i];
-    if (!j.sec.isConnected) v.root.append(j.sec);
-    if (j.done) { P.i++; continue; }
-    const chunk = j.vis.slice(j.idx, j.idx + budget);
-    const last = j.idx + chunk.length >= j.vis.length;
-    const a = j.idx === 0 ? j.lo : j.vis[j.idx - 1];
+  while (P.hi < P.sections.length && budget > 0) {
+    const j = jobAt(v, P.hi);
+    if (!j.sec.isConnected) { if (P.down) P.down.before(j.sec); else v.root.append(j.sec); }
+    const chunk = j.vis.slice(j.to, j.to + budget);
+    const last = j.to + chunk.length >= j.vis.length;
+    const a = j.to === 0 ? j.lo : j.vis[j.to - 1];
     const b = last ? j.hi : chunk[chunk.length - 1] + 1; // only the final slice draws the gap after the last page
-    j.pagesEl.append(...nodesBetween(v, j.doc, chunk, a, b, j.R));
-    j.idx += chunk.length;
+    j.pagesEl.append(...piece(v, j, chunk, a, b));
+    j.to += chunk.length;
     budget -= Math.max(1, chunk.length);
-    if (last) { j.done = true; P.i++; }
+    if (last) P.hi++;
   }
-  if (P.i >= P.jobs.length) v.pending = null;
+  doneRendering(v);
 }
-function finishRender(v) { if (v.pending) renderSome(v, Infinity); }
+// the pages just above the first one drawn
+function renderAbove(v, budget) {
+  const P = v.pending;
+  if (!P) return;
+  while (budget > 0) {
+    let j = P.jobs[P.lo];
+    if (!j || j.from === 0) {
+      if (P.lo === 0) break;
+      j = jobAt(v, --P.lo);
+      j.from = j.to = j.vis.length;
+      P.up.after(j.sec);
+      if (!j.vis.length) continue;
+      const end = j.vis.length;
+      const s = Math.max(0, end - budget);
+      const chunk = j.vis.slice(s, end);
+      j.pagesEl.prepend(...piece(v, j, chunk, s === 0 ? j.lo : j.vis[s - 1], j.hi));
+      j.from = s;
+      budget -= chunk.length;
+      continue;
+    }
+    const s = Math.max(0, j.from - budget);
+    const chunk = j.vis.slice(s, j.from);
+    j.pagesEl.prepend(...piece(v, j, chunk, s === 0 ? j.lo : j.vis[s - 1], chunk[chunk.length - 1] + 1));
+    j.from = s;
+    budget -= chunk.length;
+  }
+  doneRendering(v);
+}
+const pagesAbove = (P) => P.before[P.lo] + (P.jobs[P.lo]?.from || 0);
+const pagesBelow = (P) => P.total - P.before[P.hi] - (P.hi < P.sections.length ? P.jobs[P.hi]?.to || 0 : 0);
+function doneRendering(v) {
+  const P = v.pending;
+  if (!P || P.hi < P.sections.length || P.lo > 0 || P.jobs[0]?.from) return;
+  P.up?.remove();
+  P.down?.remove();
+  v.pending = null;
+}
+// The spacers: how tall the pages not drawn are likely to be, going by the ones that are.
+function padList(v, { top = true } = {}) {
+  const P = v.pending;
+  if (!P || P.whole) return;
+  const n = P.total - pagesAbove(P) - pagesBelow(P);
+  const h = P.down.offsetTop - (P.up.offsetTop + P.up.offsetHeight);
+  if (n > 0 && h > 0) P.avg = P.avg ? P.avg * 0.7 + (h / n) * 0.3 : h / n;
+  // (browsers stop at around 30 million pixels)
+  P.avg = Math.min(P.avg || 500, 28e6 / P.total);
+  if (top) P.up.style.height = Math.round(pagesAbove(P) * P.avg) + 'px';
+  P.down.style.height = Math.round(pagesBelow(P) * P.avg) + 'px';
+}
+// Start again from one page of a long list (section i, its k-th page): what was drawn goes, the pages around it come.
+function renderAround(v, i, k) {
+  const P = v.pending;
+  if (!P || P.whole) return;
+  for (const art of v.pageEls.values()) dropCard(art);
+  v.pageEls.clear();
+  for (const j of P.jobs) j?.sec.remove();
+  P.jobs = [];
+  P.lo = P.hi = i;
+  const j = jobAt(v, i);
+  j.from = j.to = Math.max(0, Math.min(k, j.vis.length - 1));
+  renderSome(v, 16);
+  renderAbove(v, 6);
+  padList(v);
+}
+function dropCard(art) {
+  for (const o of [io, ioFar, sizeRO, nearTopIO]) o.unobserve(art);
+  art._prevCleanup?.();
+  art._cleanup?.();
+  art._prevCleanup = art._cleanup = null;
+  art._token = (art._token || 0) + 1;
+  drawn.delete(art);
+}
+// Makes sure a page of the list is drawn; false when it isn't in the list.
+function drawPageOf(v, docId, n) {
+  const P = v.pending;
+  if (!P) return false;
+  if (P.whole) { renderSome(v, Infinity); return true; }
+  const info = v.info.get(pkey(docId, n));
+  let i = P.sections.findIndex((x) => x.doc.id === docId && (!x.R?.flat || x.R.pages[0] === info));
+  if (i < 0) return false;
+  const j = jobAt(v, i);
+  let k = j.web ? 0 : j.vis.indexOf(n);
+  if (k < 0) return false;
+  // a little further down: just carry on to it
+  const ahead = P.before[i] + k - (P.total - pagesBelow(P));
+  if (ahead >= 0 && ahead < 40) { renderSome(v, ahead + 8); padList(v, { top: false }); } else renderAround(v, i, k);
+  return true;
+}
+// Scrolling a long list: keep a few screens drawn both ways; land somewhere not drawn and it's drawn there.
+let extendRaf = 0;
+function extendSoon() {
+  if (extendRaf || !active.pending || active.pending.whole) return;
+  extendRaf = requestAnimationFrame(() => { extendRaf = 0; extendList(active); });
+}
+function extendList(v) {
+  const P = v.pending;
+  if (!P || P.whole || v !== active || !P.up.isConnected || panLocked || dragging) return;
+  const H = innerHeight;
+  const up = P.up.getBoundingClientRect(), down = P.down.getBoundingClientRect();
+  if ((up.height && up.bottom > H) || (down.height && down.top < 0)) {
+    // in the middle of what isn't drawn (the scroll bar was dragged, or a very fast flick)
+    const inUp = up.bottom > H;
+    const at = inUp ? Math.floor(-up.top / P.avg) : P.total - pagesBelow(P) + Math.floor(-down.top / P.avg);
+    const g = Math.max(0, Math.min(P.total - 1, at));
+    let lo = 0, hi = P.sections.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (P.before[m] <= g) lo = m; else hi = m - 1; }
+    renderAround(v, lo, g - P.before[lo]);
+    // the page lands where you are: the spacer above takes up the difference, so the scroll itself isn't touched
+    if (v.pending) {
+      const j = P.jobs[lo], n = j && j.vis[Math.min(g - P.before[lo], j.vis.length - 1)];
+      const art = j && (v.pageEls.get(pkey(j.doc.id, n)) || v.pageEls.get(pkey(j.doc.id, WEB)));
+      if (art) P.up.style.height = Math.max(0, P.up.offsetHeight - (art.getBoundingClientRect().top - topOffset() - 40)) + 'px';
+    }
+    fillVisibleNow(v);
+    trackPosition();
+    return;
+  }
+  for (let i = 0; i < 6 && v.pending && P.down.getBoundingClientRect().top < H * 3; i++) renderSome(v, 8);
+  if (v.pending) padList(v, { top: false });
+  if (v.pending && pagesAbove(P) && P.up.getBoundingClientRect().bottom > -H * 2) {
+    // drawn above you: the spacer gives up exactly the room they take, so nothing on screen moves
+    const first = P.up.nextElementSibling?.querySelector('.page') || P.up.nextElementSibling;
+    const y = first.getBoundingClientRect().top;
+    renderAbove(v, 8);
+    const grew = first.getBoundingClientRect().top - y;
+    const room = v.pending ? P.up.offsetHeight : 0;
+    if (v.pending) P.up.style.height = Math.max(0, pagesAbove(P) ? Math.max(200, room - grew) : 0) + 'px';
+    const off = first.getBoundingClientRect().top - y;
+    if (Math.abs(off) > 0.5) { autoScrollUntil = performance.now() + 120; window.scrollBy({ top: off, behavior: 'instant' }); }
+  }
+}
+addEventListener('scroll', extendSoon, { passive: true });
 function pumpRender(v, tok) {
-  if (v.pendingTok !== tok || !v.pending) return;
+  if (v.pendingTok !== tok || !v.pending?.whole) return;
   const t = performance.now();
   while (v.pending && performance.now() - t < 6) renderSome(v, 6);
   if (v.pending) setTimeout(() => pumpRender(v, tok), 12);
@@ -2474,11 +2646,23 @@ function fillVisibleNow(v, kept) {
 }
 
 function renderView(v, { keepScroll = true } = {}) {
+  // the page you're on, to be put back at the same height once the list is drawn again
+  const at = v === active && keepScroll && v.pageEls.size > 0 ? currentArt() : null;
+  const spot = at && !at._visit ? { doc: at.dataset.doc, n: Number(at.dataset.n), y: at.getBoundingClientRect().top } : null;
+  const back = () => {
+    const P = v.pending;
+    if (!P || P.whole || !spot) return;
+    const art = artFor(v, spot.doc, spot.n);
+    if (art) window.scrollBy({ top: art.getBoundingClientRect().top - spot.y, behavior: 'instant' });
+  };
   const kept = clearView(v, { keep: true });
   v.dirty = false;
   if (v.kind === 'reader') {
     const doc = docById(v.docId);
-    if (doc) v.root.append(sectionEl(v, doc, v.list[0]));
+    if (doc) {
+      planRender(v, [{ doc, R: v.list[0] }]);
+      if (v.pending.whole) renderSome(v, Infinity); else { renderSome(v, 24); padList(v); back(); }
+    }
     fillVisibleNow(v, kept);
     return;
   }
@@ -2493,12 +2677,14 @@ function renderView(v, { keepScroll = true } = {}) {
     return;
   }
   if (!v.list.length) { v.root.append(noResults(scope.length)); done(); return; }
-  v.pending = { jobs: v.list.map((R) => sectionJob(v, R.doc, R)), i: 0 };
+  planRender(v, v.list.map((R) => ({ doc: R.doc, R })));
   const tok = v.pendingTok;
-  renderSome(v, keepScroll ? Infinity : 24); // keeping the place needs every page there; a fresh search needs a screenful
+  renderSome(v, keepScroll && v.pending.whole ? Infinity : 24); // keeping the place needs the pages there; a fresh search needs a screenful
+  padList(v);
+  if (keepScroll) back();
   if (!keepScroll) window.scrollTo({ top: 0, behavior: 'instant' });
   done();
-  if (v.pending) setTimeout(() => pumpRender(v, tok), 30);
+  if (v.pending?.whole) setTimeout(() => pumpRender(v, tok), 30);
 }
 
 // Re-highlight without rebuilding the page list (keeps the reader where it is).
@@ -2717,22 +2903,24 @@ async function settle(v, k, target, wasInstant) {
   }
 }
 
+// The first page with hits on (or below) the line at `top`, among the pages drawn: { p, art }.
+function hitPageAt(v, top) {
+  const arts = v.root.getElementsByClassName('page');
+  let lo = 0, hi = arts.length - 1, k = arts.length;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (arts[m].getBoundingClientRect().bottom > top) { k = m; hi = m - 1; } else lo = m + 1; }
+  for (; k < arts.length; k++) {
+    const a = arts[k];
+    if (a._ctx || a.hidden) continue;
+    const p = a._web ? webR(v, docById(a.dataset.doc))?.pages[0] : v.info.get(pkey(a.dataset.doc, Number(a.dataset.n)));
+    if (p) return { p, art: a };
+  }
+  return null;
+}
 // If the reader scrolled away since the last jump, continue from what's on screen.
 function startFromViewport(v, dir) {
-  const arts = [];
-  for (const R of v.list) for (const p of R.pages) arts.push(p);
-  const top = topOffset();
-  let lo = 0, hi = arts.length - 1, idx = arts.length;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const p = arts[mid];
-    const R = v.list.find((r) => r.pages.includes(p));
-    const a = artFor(v, R.doc.id, p.n);
-    const rect = a ? a.getBoundingClientRect() : { bottom: 0 };
-    if (rect.bottom > top + 40) { idx = mid; hi = mid - 1; } else lo = mid + 1;
-  }
-  if (idx >= arts.length) return dir > 0 ? 0 : v.total - 1;
-  return dir > 0 ? arts[idx].h0 : arts[idx].h0 - 1;
+  const at = hitPageAt(v, topOffset() + 40);
+  if (!at) return dir > 0 ? 0 : v.total - 1;
+  return dir > 0 ? at.p.h0 : at.p.h0 - 1;
 }
 
 function step(dir) {
@@ -2743,19 +2931,20 @@ function step(dir) {
   else goTo(v, v.cur + dir);
 }
 
-function stepColor(color) {
+async function stepColor(color) {
   const v = active;
   if (!v.total) return;
   const start = v.cur + 1;
-  let best = null, first = null;
-  for (const R of v.list) for (const p of R.pages) p.ranges.forEach((r, i) => {
-    if (r[2] !== color) return;
-    const h = p.h0 + i;
-    if (first == null) first = h;
-    if (best == null && h >= start) best = h;
-  });
-  const k = best ?? first;
-  if (k != null) goTo(v, k);
+  const pages = hitPages(v);
+  const from = Math.max(0, pages.findIndex((x) => start < x.p.h0 + x.p.count));
+  // from the current hit on, then round from the top; stops at the first one (a page's hits are only listed as it's reached)
+  for (let i = 0; i <= pages.length; i++) {
+    const { R, p } = pages[(from + i) % pages.length];
+    if (nativeIndex) await S.texts.page(R.doc.id, p.n).catch(() => {});
+    if (active !== v || !v.total) return;
+    const k = p.ranges.findIndex((r, j) => r[2] === color && (i > 0 || p.h0 + j >= start));
+    if (k >= 0) { goTo(v, p.h0 + k); return; }
+  }
 }
 
 async function scrollToPage(v, docId, n) {
@@ -2766,6 +2955,12 @@ async function scrollToPage(v, docId, n) {
   }
   if (!art && v.kind === 'results') {
     const doc = docById(docId);
+    // (in a long list the pages around it may not be drawn yet: draw the nearest one with hits)
+    if (v.pending && !v.pending.whole) {
+      const R = v.list.find((r) => r.doc.id === docId && !r.flat);
+      const near = R && (R.pages.findLast((p) => p.n < n) || R.pages[0]);
+      if (near) artFor(v, docId, near.n);
+    }
     const g = $$('.gap', v.root).find((x) => x.dataset.doc === docId && Number(x.dataset.a) < n && Number(x.dataset.b) > n);
     if (doc && g) {
       const key = g.dataset.key;
@@ -2918,14 +3113,36 @@ function updateOutline() {
     trackPosition();
     return;
   }
-  setHTML(box, `<div class="ol-title">${v.kind === 'reader' ? 'Pages with hits' : 'Jump to'}</div>` + v.list.map((R) => {
-    const chips = R.pages.slice(0, 500).map((p) => `<button class="ol-p" data-doc="${R.doc.id}" data-n="${p.n}" title="Page ${esc(plabel(R.doc, p.n))} · ${plural(p.count, 'hit')}">${esc(plabel(R.doc, p.n))}${p.count > 1 ? `<sup>${p.count}</sup>` : ''}</button>`).join('');
-    const more = R.pages.length > 500 ? `<span class="ol-more">+${fmt(R.pages.length - 500)}</span>` : '';
+  // page buttons: all of them for a list of ordinary length; for a very long one, a document's are made as it's
+  // scrolled into view (tens of thousands at once held up every search)
+  const lazy = v.list.reduce((t, R) => t + Math.min(500, R.pages.length), 0) > 1500;
+  olSeen.disconnect();
+  const html = `<div class="ol-title">${v.kind === 'reader' ? 'Pages with hits' : 'Jump to'}</div>` + v.list.map((R, i) => {
+    const { chips, more } = lazy ? { chips: '', more: '' } : olChips(R);
+    const tall = lazy ? ` data-i="${i}" style="min-height:${Math.ceil(Math.min(500, R.pages.length) / 6) * 26}px"` : '';
     const name = v.kind === 'reader' ? '' : `<button class="ol-doc" data-doc="${R.doc.id}" data-n="${R.pages[0].n}"><span>${esc(R.doc.name)}</span><em>${fmt(R.hits)}</em></button>`;
-    return `<div class="ol-group">${name}<div class="ol-pages">${chips}${more}</div></div>`;
-  }).join(''));
+    return `<div class="ol-group">${name}<div class="ol-pages"${tall}>${chips}${more}</div></div>`;
+  }).join('');
+  if (lazy) box._html = null; // (filled in as it scrolls: always drawn afresh)
+  setHTML(box, html);
+  if (lazy) for (const d of box.querySelectorAll('.ol-pages[data-i]')) { d._R = v.list[Number(d.dataset.i)]; olSeen.observe(d); }
   trackPosition();
 }
+function olChips(R) {
+  return {
+    chips: R.pages.slice(0, 500).map((p) => `<button class="ol-p" data-doc="${R.doc.id}" data-n="${p.n}" title="Page ${esc(plabel(R.doc, p.n))} · ${plural(p.count, 'hit')}">${esc(plabel(R.doc, p.n))}${p.count > 1 ? `<sup>${p.count}</sup>` : ''}</button>`).join(''),
+    more: R.pages.length > 500 ? `<span class="ol-more">+${fmt(R.pages.length - 500)}</span>` : '',
+  };
+}
+function olFill(d) {
+  if (!d?._R) return;
+  const { chips, more } = olChips(d._R);
+  d._R = null;
+  olSeen.unobserve(d);
+  d.style.minHeight = '';
+  d.innerHTML = chips + more;
+}
+const olSeen = new IntersectionObserver((es) => { let any = false; for (const e of es) if (e.isIntersecting) { olFill(e.target); any = true; } if (any) { curArt = null; trackPosition(); } }, { rootMargin: '300px 0px' });
 
 const progressText = (d) => `${d.phase === 'download' ? 'Downloading' : d.phase === 'scan' ? 'Reading scanned pages' : 'Reading'}… ${d.progress ? Math.round(d.progress * 100) + '%' : ''}`;
 // While a file downloads or reads, only its own text and bar change — nothing else in the library is touched.
@@ -3097,6 +3314,8 @@ function currentArt() {
   return best;
 }
 
+// whether the pages panel is showing (always, on a wide screen)
+const panelShown = () => !!$('#outlineList')?.offsetHeight;
 // Highlight where the reader currently is (outline chip + reader page box).
 let trackRaf = 0;
 function trackPosition() {
@@ -3112,6 +3331,7 @@ function trackPosition() {
     if (jump && !jump._editing && active === reader) jump.value = plabel(docById(reader.docId), curPageN);
     if (!changed && $('#outline .on')) return;
     $$('#outline .on').forEach((b) => b.classList.remove('on'));
+    if (panelShown()) { const g = $$('#outlineList .ol-pages[data-i]').find((d) => d._R?.doc.id === art.dataset.doc); if (g) olFill(g); }
     const chip = $(`#outline :is(.ol-p, .ol-row)[data-doc="${art.dataset.doc}"][data-n="${art.dataset.n}"]`);
     if (chip) {
       chip.classList.add('on');
@@ -3142,7 +3362,8 @@ function removeDoc(id) {
   if (reader.docId === id) closeReader();
   runSearch();
   pendingRemoval = { doc, pages, idx, timer: setTimeout(finalizeRemoval, 6000) };
-  toast(`Removed “${doc.name}”`, { action: 'Undo', onAction: undoRemoval, ms: 6000 });
+  try { localStorage.setItem('findly:removing', doc.id); } catch {} // (closed before then: finished on the next start)
+  toast(`Removed “${doc.name}”${cloudOn ? ' here and on your other devices' : ''}`, { action: 'Undo', onAction: undoRemoval, ms: 6000 });
 }
 function finalizeRemoval() {
   if (!pendingRemoval) return;
@@ -3152,13 +3373,21 @@ function finalizeRemoval() {
   closePdf(doc.id);
   forgetHtml(doc.id);
   S.texts.forget?.(doc.id);
-  store.deleteDoc(doc.id).catch(() => {});
+  store.deleteDoc(doc.id).catch(() => {}).then(() => { try { localStorage.removeItem('findly:removing'); } catch {} });
+  dropShared(doc);
+}
+// a document that's removed takes the text shared for it along (unless another copy of the same file uses it)
+function dropShared(doc) {
+  if (!cloudOn || !isNative) return;
+  const key = sideKey(doc.name, doc.size);
+  if (!S.docs.some((d) => d !== doc && sideKey(d.name, d.size) === key)) { removeFile(key); shared.delete(key); }
 }
 function undoRemoval() {
   if (!pendingRemoval) return;
   clearTimeout(pendingRemoval.timer);
   const { doc, pages, idx } = pendingRemoval;
   pendingRemoval = null;
+  try { localStorage.removeItem('findly:removing'); } catch {}
   S.docs.splice(idx, 0, doc);
   S.texts.attach(doc.id, pages);
   runSearch();
@@ -3784,7 +4013,7 @@ function onImported(e) {
   if (done < total) libStatus.show(`Adding ${name ? `“${name}” · ` : ''}${done} of ${total}`, done / total);
   else libStatus.done(`Added ${plural(total, 'document')} to the library folder · reading them now`);
   clearTimeout(importSyncT);
-  importSyncT = setTimeout(() => syncFolder(), done >= total ? 50 : 1500);
+  importSyncT = setTimeout(() => syncFolder().catch(() => {}), done >= total ? 50 : 1500);
 }
 
 // Dropped items can include whole folders; read them recursively.
@@ -3846,7 +4075,9 @@ function addFiles(fileList, folderId = null, { quietSkip = false } = {}) {
   for (const file of files) {
     const kind = kindOf(file.name);
     if (!kind) continue;
-    const dup = S.docs.find((d) => d.name === file.name && d.size === file.size);
+    // (the same file in two folders of the library is two documents: told apart by where they are. Taken for one, it kept
+    // switching between the two and never finished "reading")
+    const dup = S.docs.find((d) => d.name === file.name && d.size === file.size && !(file._diskPath && (file._has?.has(d.id) || (getDiskPath(d.id) || file._diskPath) !== file._diskPath)));
     if (dup && file._diskPath && dup.status) continue; // already on its way in
     if (dup && file._diskPath) { // already in the library: from now on it's this file in the folder
       setDiskPath(dup.id, file._diskPath);
@@ -3861,7 +4092,9 @@ function addFiles(fileList, folderId = null, { quietSkip = false } = {}) {
     // same name, or the same document with a different edition letter/year: probably a newer copy
     const older = S.docs.find((d) => !d.status && d.kind === kind && (d.name === file.name || editionKey(d.name) === editionKey(file.name)));
     if (older && !forceNew.has(file) && !file._diskPath) { maybeNewer.push({ file, doc: older }); continue; }
-    const meta = { id: uid(), name: file.name, kind, size: file.size, addedAt: Date.now(), order: file._order ?? ++order, enabled: true, status: 'indexing', progress: 0, v: EXTRACTOR_VERSION, folderId: folderId || null };
+    const was = file._was; // known, but its text was lost (see `lost`): the same document, with its names, links and place
+    const meta = { ...was, id: was?.id || uid(), name: file.name, kind, size: file.size, addedAt: was?.addedAt || Date.now(), order: file._order ?? was?.order ?? ++order, enabled: was ? was.enabled !== false : true, status: 'indexing', progress: 0, v: EXTRACTOR_VERSION, folderId: folderId || null };
+    if (file._pos != null) meta.pos = file._pos;
     if (file._diskPath) setDiskPath(meta.id, file._diskPath);
     S.docs.push(meta);
     queue = queue.then(() => ingest(file, meta));
@@ -3883,7 +4116,7 @@ async function readPdfInPlace(file, meta, onProgress) {
     const { path: p } = await Files.freeName({ name: meta.name, folder: '' });
     const STEP = 3 * 1024 * 1024;
     for (let a = 0; a < file.size || a === 0; a += STEP) {
-      await Files.write({ path: p, data: await blobB64(file.slice(a, a + STEP)), append: a > 0 });
+      await Files.write({ path: p, data: await blobB64(file.slice(a, a + STEP)), append: a > 0, last: a + STEP >= file.size });
       onProgress(Math.min(file.size, a + STEP) / Math.max(1, file.size), 1);
       if (!file.size) break;
     }
@@ -3931,7 +4164,10 @@ async function ingest(file, meta) {
       }
     };
     const inPlace = nativePdf && meta.kind === 'pdf';
-    let { pages, bytes, baseUrl, path } = inPlace ? await readPdfInPlace(file, meta, onProgress) : await readFile(file, onProgress);
+    // another device's reading of this very file, if it left one (Windows; the iPhone takes those in by itself)
+    const given = file._side ? await readSidecar(file._side, meta).catch(() => null) : null;
+    if (given) Object.assign(meta, given.meta);
+    let { pages, bytes, baseUrl, path } = given ? { pages: given.pages, bytes: null } : inPlace ? await readPdfInPlace(file, meta, onProgress) : await readFile(file, onProgress);
     // a page that builds itself with scripts: search the text it actually shows
     if (meta.kind === 'html' && typeof bytes === 'string' && /<script[\s>]/i.test(bytes)) {
       const shown = (await renderedText(bytes, meta.source?.url || baseUrl).catch(() => '')).trim();
@@ -3940,13 +4176,14 @@ async function ingest(file, meta) {
     }
     const pdfLabels = pages.labels;
     const before = pages, pdfMarks = pages.marks;
-    if (hasLiveText && meta.kind === 'pdf' && path) pages = await liveTextInPlace(path, pages, meta);
+    if (given) { /* read already */ }
+    else if (hasLiveText && meta.kind === 'pdf' && path) pages = await liveTextInPlace(path, pages, meta);
     else if (hasLiveText && meta.kind === 'pdf' && bytes) pages = await liveText(bytes, pages, meta);
     // headings and captions, where the page's text is still the one they were found in
     if (pdfMarks) { meta.marks = pages.map((t, n) => (t === before[n] ? pdfMarks[n] : null)); meta.marksV = MARKS_V; }
     const chars = pages.reduce((a, p) => a + p.trim().length, 0);
     meta.pages = pages.length;
-    meta.labels = docLabels(meta.kind, pages, pdfLabels);
+    if (!given || !meta.labels) meta.labels = docLabels(meta.kind, pages, pdfLabels);
     meta.labelsV = LABELS_V;
     meta.hash = textHash(pages);
     meta.noText = meta.kind === 'pdf' && chars < pages.length * 25;
@@ -3958,14 +4195,18 @@ async function ingest(file, meta) {
     delete meta.progress;
     delete meta.phase;
     S.texts.set(meta.id, pages);
+    lost.delete(meta.id);
     try {
+      await S.texts.flushed(); // its text is safely stored before it's listed for good
+      const bad = S.texts.takeError?.();
+      if (bad) throw bad;
       await store.addDoc(stripMeta(meta), pages, bytes);
     } catch (e) {
       if (stuckStorage(e)) storageStuck();
       else toast(`“${meta.name}” is searchable now but couldn’t be saved on this device (${e.message || 'storage full'})`);
     }
     if (meta.noText) toast(`“${meta.name}” has little or no text — it may be scanned. Use Original view to read it.`);
-    if (cloudOn) writeSidecar(meta, pages);
+    if (cloudOn && !given) writeSidecar(meta, pages);
     bringArrived(diskPathOf);
     if (readingLib && !S.docs.some((d) => d.status)) { readingLib = false; if (!bring.total) libStatus.done('All your documents are in'); }
   } catch (err) {
@@ -4134,48 +4375,82 @@ function organiseSoon() {
 }
 async function organiseDisk() {
   while (syncing) await syncing.catch(() => {});
+  // (iCloud: every device sees the same folder, so only the one where a document was moved moves its file. All of
+  // them doing it, each by its own idea of where things go, had files going back and forth)
+  if (cloudOn) { if (cloudSwitching) return; await syncState().catch(() => {}); }
+  const mine = (p) => { // moved here, or its folder was renamed here
+    if (!cloudOn) return true;
+    const d = lib()?.docs?.[nfc(p)];
+    return d?.by === ME || (d?.folderId && lib().folders?.[d.folderId]?.by === ME);
+  };
+  while (syncing) await syncing.catch(() => {});
   syncing = (async () => {
     const paths = await store.paths();
-    // a document being read stays put this time (its file is open); it moves on a later pass
-    const busy = new Set([...openPdfIds(), reader.docId].filter(Boolean));
+    // a document being read stays put this time (its file is open); it moves a little later
+    const onShow = new Set([...document.querySelectorAll('article.page')].filter((a) => a._filled).map((a) => a.dataset.doc));
+    const busy = new Set([reader.docId, ...onShow].filter(Boolean));
+    let left = false;
     let moved = false;
     for (const d of S.docs) {
       const p = !d.status && paths.get(d.id);
-      if (!p || busy.has(d.id)) continue;
+      if (!p || !mine(p)) continue;
       const want = folderDir(d.folderId);
-      if (p.split('/').slice(0, -1).join('/') === want) continue;
+      if (nfc(p.split('/').slice(0, -1).join('/')) === nfc(want)) continue;
+      if (busy.has(d.id)) { left = true; continue; }
+      closePdf(d.id);
       try {
         const r = await Files.moveTo({ from: p, folder: want });
-        if (r?.path && r.path !== p) { await store.setPath(d.id, r.path); moved = true; }
+        if (r?.path && r.path !== p) { movedRecord(p, r.path); await store.setPath(d.id, r.path); moved = true; }
       } catch {}
     }
     if (moved) libPathsP = null; // where the reader opens files from
+    if (left) { clearTimeout(organiseT); organiseT = setTimeout(organiseDisk, 20000); }
   })().finally(() => { syncing = null; });
   return syncing;
 }
+// Documents this device knows but has no text for: the phone was set up from a backup (the text isn't in it), or the
+// app was closed at a bad moment. They used to vanish from the library for good, their files taken for ones already
+// in it. They come in again as the same documents, with their names, links, folders and place.
+const lost = new Map(); // id -> what was known about it
+// files that were there a moment ago and aren't now (iCloud's list can have holes while it changes): only gone when
+// they're still gone a little later
+const missingAt = new Map();
+const gaveUpOn = new Map(); // changed files that couldn't be read again: path -> size, not tried over and over
+let stateSince = 0;
 let syncAgain = false;
 async function syncFolder() {
   if (!isNative) return;
   if (syncing) { syncAgain = true; return syncing; } // once more when this one's done (so nothing asked for is missed)
   syncing = (async () => {
     // the library is moving between iCloud and this device: nothing is looked at until it's all across
-    if (cloudSwitching) return;
+    if (cloudSwitching || cloudAway) return;
     // documents renamed in the move (another of the same name was already there) keep their place and text
     const moved = await takeMoved().catch(() => ({}));
     if (Object.keys(moved).length) for (const [id, p] of await store.paths()) if (moved[p]) { await store.setPath(id, moved[p]); setDiskPath(id, moved[p]); }
     const [all, paths] = await Promise.all([listAll().catch((e) => (/switching/.test(e?.message || e) ? null : Promise.reject(e))), store.paths()]);
     if (!all) return;
     const files = all.files || [];
-    const byPath = new Map([...paths].map(([id, p]) => [p, id]));
     const onDisk = new Map(files.map((f) => [f.path, f]));
     const waiting = new Set(all.waiting || []); // still coming down from iCloud: not deleted
+    const unread = (all.unread || []).map((d) => (d ? d + '/' : '')); // folders that couldn't be looked into just now
+    const there = (p) => onDisk.has(p) || waiting.has(p) || unread.some((d) => p.startsWith(d));
+    let changed = false; // whether anything in the library is different after this
+    // the ones whose text is gone aren't in the library yet: their files are read again
+    const lostAt = new Map();
+    for (const [id, p] of [...paths]) {
+      if (!lost.has(id)) continue;
+      paths.delete(id);
+      if (there(p)) lostAt.set(p, lost.get(id));
+      else if (!all.gathering) { lost.delete(id); store.deleteDoc(id, { keepFile: true }).catch(() => {}); }
+    }
+    const byPath = new Map([...paths].map(([id, p]) => [p, id]));
     // (no checking again on a timer: the app says when iCloud has brought something new)
     // a document this device already has that's now somewhere else in the folder (or the library switched between
     // this device and iCloud): it points at the file there and keeps its text (nothing is read again)
     const claimed = new Set(paths.values());
     const free = [...files.map((f) => ({ path: f.path, size: f.size })), ...[...waiting].map((p) => ({ path: p, size: all.waitingSizes?.[p] }))].filter((f) => !claimed.has(f.path));
     for (const [id, path] of paths) {
-      if (onDisk.has(path) || waiting.has(path)) continue;
+      if (there(path)) continue;
       const doc = docById(id);
       if (!doc || doc.status) continue;
       const name = path.split('/').pop();
@@ -4186,20 +4461,33 @@ async function syncFolder() {
       byPath.delete(path);
       byPath.set(to, id);
       setDiskPath(id, to);
+      movedRecord(path, to);
       await store.setPath?.(id, to);
+      libPathsP = null;
     }
-    // gone from the folder: gone from the library
-    for (const [id, path] of paths) {
-      if (onDisk.has(path) || waiting.has(path)) continue;
+    // gone from the folder: gone from the library (with iCloud on, only once they've stayed gone for a bit, and never
+    // while iCloud is still listing what there is)
+    let look = false;
+    for (const p of [...missingAt.keys()]) if (there(p) || !byPath.has(p)) missingAt.delete(p);
+    const goneNow = [...paths].filter(([id, path]) => !there(path) && docById(id) && !docById(id).status);
+    const wait = !cloudOn ? 0 : goneNow.length > Math.max(5, S.docs.length / 3) ? 30000 : 6000;
+    for (const [id, path] of goneNow) {
+      if (all.gathering) { look = true; continue; }
+      if (!missingAt.has(path)) missingAt.set(path, Date.now());
+      if (Date.now() - missingAt.get(path) < wait) { look = true; continue; }
+      missingAt.delete(path);
       const doc = docById(id);
-      if (!doc || doc.status) continue;
       S.docs.splice(S.docs.indexOf(doc), 1);
       S.texts.delete(id);
       closePdf(id);
       store.deleteDoc(id, { keepFile: true }).catch(() => {});
+      byPath.delete(path);
+      changed = true;
     }
+    if (look) lookLater(3500);
+    const lostIds = Object.fromEntries([...lostAt].map(([p, d]) => [p, d.id]));
     // what this device already has: the app takes in from iCloud only what isn't here (and starts on that now)
-    if (cloudOn) { setKnown([...byPath.keys(), ...pendingDiskPaths()]); syncNow(); }
+    if (cloudOn) { setKnown([...byPath.keys(), ...pendingDiskPaths()], lostIds); syncNow(); }
     const fresh = [];
     // a backup opened in Findly (or dropped in its folder): offer to bring it in, read from disk a piece at a time
     for (const f of files) {
@@ -4217,19 +4505,30 @@ async function syncFolder() {
     // every document in iCloud that isn't in the library yet: the one count the progress line shows
     const missingNow = () => [...files.map((f) => f.path), ...waiting].filter((p) => isDocPath(p) && !byPath.has(p) && !setAside.has(p));
     // (nothing to work with yet: neither its text nor the document itself is on this device)
-    const stuck = (p) => !onDisk.has(p) && !onDisk.has(sideKey(p.split('/').pop()));
-    if (cloudOn) bringSet(missingNow(), missingNow().filter(stuck).length);
-    if (cloudOn && waiting.has(STATE)) return; // the library's order and folders first (the app fetches it, then says)
-    const st = cloudOn ? await readState(onDisk) : null;
-    const known = (p) => st?.docs?.[p];
+    const sizeOf = (p) => onDisk.get(p)?.size ?? all.waitingSizes?.[p];
+    const sideOf = (p) => [sideKey(p.split('/').pop(), sizeOf(p)), oldSideKey(p.split('/').pop())].find((k) => onDisk.has(k));
+    const stuck = (p) => !onDisk.has(p) && !sideOf(p);
+    const bringNow = () => { const m = missingNow(); bringSet(m, m.filter(stuck).length); };
+    if (cloudOn) bringNow();
+    // the library's order and folders first (the app fetches them, then says); without a connection, not for ever
+    if (cloudOn && waiting.has(STATE) && !onDisk.has(STATE)) {
+      stateSince ||= Date.now();
+      if (Date.now() - stateSince < 20000) { lookLater(6000); return; }
+    } else stateSince = 0;
+    if (cloudOn) await syncState();
+    const known = (p) => (cloudOn ? lib()?.docs?.[nfc(p)] : null);
     const newcomers = [];
-    const pending = pendingDiskPaths(); // already on their way in (still being read)
+    const seenNew = new Set();
+    // already on their way in (still being read), and any that finished since the list was made at the top
+    for (const [id, p] of await store.paths()) if (!lost.has(id)) byPath.set(p, id);
+    const pending = pendingDiskPaths();
     for (const p of [...files.map((f) => f.path), ...waiting]) {
       const name = p.split('/').pop();
       if (!kindOf(name) || name === 'Put documents here.txt' || /^(Backups|\.findly)\//.test(p)) continue;
-      if (byPath.has(p) || pending.has(p) || handled.has(p) || newcomers.some((n) => n.path === p)) continue;
+      if (byPath.has(p) || pending.has(p) || handled.has(p) || seenNew.has(p)) continue;
       if (setAside.has(p)) { showSetAside(); continue; }
       if (!onDisk.has(p)) continue; // still coming down from iCloud: it's read once it's here
+      seenNew.add(p);
       newcomers.push({ path: p, name, size: onDisk.get(p)?.size });
     }
     for (const f of files) {
@@ -4237,12 +4536,22 @@ async function syncFolder() {
       const id = byPath.get(f.path);
       const doc = id && docById(id);
       // replaced or edited in the folder: read it again in place
-      if (doc && !doc.status && doc.size && f.size && f.size !== doc.size && kindOf(f.path)) {
+      if (doc && !doc.status && doc.size && f.size && f.size !== doc.size && kindOf(f.path) && gaveUpOn.get(f.path) !== f.size) {
         try {
-          const { pages, bytes } = await readFile(lazyFile(f.path, f.size));
+          const old = { name: doc.name, size: doc.size };
+          const file = Object.assign(lazyFile(f.path, f.size), { _diskPath: f.path });
+          const inPlace = nativePdf && doc.kind === 'pdf';
+          let { pages, bytes } = inPlace ? await readPdfInPlace(file, { id: `again:${doc.id}`, name: doc.name }, () => {}) : await readFile(file);
+          if (inPlace && hasLiveText) {
+            const plain = pages;
+            pages = await liveTextInPlace(f.path, plain, doc);
+            pages.marks = plain.marks && pages.map((t, n) => (t === plain[n] ? plain.marks[n] : null));
+          }
           setDiskPath(doc.id, f.path);
           await replaceDoc(doc, { pages, bytes, size: f.size }, false);
-        } catch {}
+          if (cloudOn) { writeSidecar(doc, pages); dropShared(old); }
+          changed = true;
+        } catch { gaveUpOn.set(f.path, f.size); }
       }
     }
     // in the order your other devices have them (then by name), into the folders they're in there
@@ -4250,50 +4559,58 @@ async function syncFolder() {
     newcomers.sort((a, b) => rank(a) - rank(b) || byName(a, b));
     let order = S.docs.reduce((m, d) => Math.max(m, d.order || 0), 0);
     const folderFor = (n) => {
-      const k = known(n.path);
-      if (k?.folderId && S.folders.some((f) => f.id === k.folderId)) return k.folderId;
+      const k = known(n.path), was = lostAt.get(n.path);
+      if (k) return k.folderId && folderById(k.folderId) ? k.folderId : null;
+      if (was?.folderId && folderById(was.folderId)) return was.folderId;
       const dir = n.path.split('/').slice(0, -1).filter(Boolean).join(' › ');
       return dir ? folderNamed(dir).id : null;
     };
-    if (st?.folders?.length) mergeFolders(st.folders);
     // what the app has taken in from iCloud: its text is already in the search database, so each one is just
     // listed (nothing is read, nothing big passes through here)
     let came = 0;
     const synced = cloudOn && nativeIndex ? await takeSynced().catch(() => []) : [];
     for (const e of synced) {
-      if (!e?.id || byPath.has(e.path) || pending.has(e.path) || !kindOf(e.name || '')) { S.texts.forget?.(e?.id); continue; } // already here
-      const k = known(e.path) || {};
-      const meta = { ...(e.meta || {}), id: e.id, name: e.name, kind: kindOf(e.name), size: e.size || 0, addedAt: Date.now(), order: e.order ?? k.order ?? ++order, enabled: (e.enabled ?? k.enabled) !== false, folderId: folderFor({ path: e.path }) };
+      if (!e?.id || docById(e.id) || byPath.has(e.path) || pending.has(e.path) || !kindOf(e.name || '')) { if (!docById(e?.id)) S.texts.forget?.(e?.id); continue; } // already here
+      const k = known(e.path) || {}, was = lostAt.get(e.path);
+      const meta = { ...was, ...(e.meta || {}), id: e.id, name: e.name, kind: kindOf(e.name), size: e.size || 0, addedAt: was?.addedAt || Date.now(), order: k.order ?? e.order ?? was?.order ?? ++order, enabled: (k.enabled ?? e.enabled ?? was?.enabled) !== false, folderId: folderFor({ path: e.path }) };
+      if (k.pos != null) meta.pos = k.pos; else delete meta.pos;
       setDiskPath(meta.id, e.path);
       byPath.set(e.path, meta.id);
       S.docs.push(meta);
       S.texts.attach(meta.id, e.lens || []);
       if (e.opening) S.texts.openings?.set(meta.id, e.opening);
       await store.addDoc(stripMeta(meta), null, null).catch(() => {});
+      if (was) { lost.delete(was.id); if (was.id !== meta.id) store.deleteDoc(was.id, { keepFile: true }).catch(() => {}); }
       came++;
       if (came % 20 === 0) await new Promise((r) => setTimeout(r, 0)); // room for your taps
     }
     // documents with no text from another device are read here, but only once the app has taken in everything
     // it can (never both at once)
     const appLeft = cloudOn && [...handled].some((p) => !byPath.has(p));
-    if (!appLeft) for (const n of newcomers) fresh.push(n);
+    if (!appLeft || !nativeIndex) for (const n of newcomers) if (!byPath.has(n.path)) fresh.push(n); // (not one the app has just taken in)
     // the rest are read here (one at a time, as each one's turn comes: never all in memory at once)
-    const lazy = fresh.map((n) => Object.assign(lazyFile(n.path, n.size), { _diskPath: n.path, _folder: folderFor(n), _order: known(n.path)?.order }));
+    const here = new Set(byPath.values()); // documents that have a file of their own
+    const lazy = fresh.map((n) => Object.assign(lazyFile(n.path, n.size), { _diskPath: n.path, _folder: folderFor(n), _order: known(n.path)?.order, _pos: known(n.path)?.pos, _was: lostAt.get(n.path), _has: here, _side: cloudOn && !nativeIndex ? sideOf(n.path) : null }));
     const byFolder = new Map();
     for (const file of lazy) { if (!byFolder.has(file._folder)) byFolder.set(file._folder, []); byFolder.get(file._folder).push(file); }
+    // (the app is told first: it mustn't start on one that's being read here)
+    if (cloudOn && (came || lazy.length)) await setKnown([...byPath.keys(), ...pendingDiskPaths(), ...lazy.map((f) => f._diskPath)], lostIds);
     for (const [fid, list] of byFolder) addFiles(list, fid, { quietSkip: true });
-    if (cloudOn && (came || lazy.length)) setKnown([...byPath.keys(), ...pendingDiskPaths(), ...lazy.map((f) => f._diskPath)]);
-    if (st) S.docs.sort((a, b) => (a.order || 0) - (b.order || 0));
-    if (cloudOn) bringSet(missingNow(), missingNow().filter(stuck).length);
+    if (cloudOn && (came || lazy.length)) S.docs.sort((a, b) => (a.order || 0) - (b.order || 0));
+    if (cloudOn) bringNow();
     if (lazy.length && !bring.total) { readingLib = true; libStatus.show(`Reading ${plural(lazy.length, 'new document')}…`, null); }
     if (lazy.length && bring.total) readingLib = true;
-    if (came || !lazy.length) refreshSoon();
+    // (the list and the search are only done again when something is different: this runs every time iCloud so much as
+    // finishes a download, and searching the whole library each time kept the iPad busy for nothing)
+    if (came || changed) refreshSoon();
   })().finally(() => {
     syncing = null;
-    if (syncAgain) { syncAgain = false; setTimeout(() => syncFolder(), 0); }
+    if (syncAgain) { syncAgain = false; setTimeout(() => syncFolder().catch(() => {}), 0); }
   });
   return syncing;
 }
+let laterT = 0;
+function lookLater(ms) { clearTimeout(laterT); laterT = setTimeout(() => syncFolder().catch(() => {}), ms); }
 // Bringing in an iCloud library: one count for the whole thing (every document in iCloud that isn't in the library
 // yet), one line at the top of the library that only says it's done when it is, and the list refreshed every few
 // seconds rather than with every document.
@@ -4321,7 +4638,7 @@ function showSetAside() {
   const names = setAside.list.map((p) => p.split('/').pop());
   toast(`${names.length === 1 ? `“${names[0]}” couldn’t` : `${plural(names.length, 'document')} couldn’t`} come in: Findly closed while reading ${names.length === 1 ? 'it' : 'them'}, so ${names.length === 1 ? 'it was' : 'they were'} set aside`, {
     action: 'Retry', ms: 15000,
-    onAction: () => { setAside.clear(); setAsideShown = false; syncFolder(); },
+    onAction: () => { setAside.clear(); setAsideShown = false; syncFolder().catch(() => {}); },
   });
 }
 function bringSet(paths, waiting) {
@@ -4361,7 +4678,7 @@ function onSynced(e) {
   if (!e) return;
   if (syncedT && e.finished === undefined) return; // (already due)
   clearTimeout(syncedT);
-  syncedT = setTimeout(() => { syncedT = 0; syncFolder(); }, e.finished === undefined ? 1500 : 50);
+  syncedT = setTimeout(() => { syncedT = 0; syncFolder().catch(() => {}); }, e.finished === undefined ? 1500 : 50);
 }
 // A document in the Findly folder, read only when its turn comes (a whole iCloud library read up front used to
 // run the app out of memory)
@@ -4371,14 +4688,17 @@ function lazyFile(path, size) {
   return { name, size: size || 0, arrayBuffer: () => readBytes(path), text: async () => new TextDecoder().decode(await readBytes(path)) };
 }
 // Spotlight: every document, with its text, so a search on the iPhone finds it.
-let spotT = 0;
+let spotT = 0, spotSig = '';
 function indexSpotlight() {
   if (!isNative) return;
   clearTimeout(spotT);
   spotT = setTimeout(() => {
     // on the iPhone the text isn't in memory: Spotlight gets the start of each document
     const docs = S.docs.filter((d) => !d.status).map((d) => ({ id: d.id, title: d.name.replace(/\.[a-z0-9]+$/i, ''), pages: d.pages || S.texts.count(d.id), text: nativeIndex ? S.texts.opening(d.id) : (S.texts.get(d.id) || []).join('\n').slice(0, 200000) }));
-    Link.index({ docs }).catch(() => {});
+    const sig = docs.map((d) => `${d.id}|${d.title}|${d.pages}|${d.text.length}`).join('\n');
+    if (sig === spotSig) return; // (nothing new since last time)
+    spotSig = sig;
+    Link.index({ docs }).catch(() => { spotSig = ''; });
   }, 3000);
 }
 // Shortcuts / Siri ("Search documents for…") and Spotlight results open here.
@@ -4393,112 +4713,170 @@ function openFromSystem(r) {
   else if (r.doc && docById(r.doc)) openReader(r.doc, 0);
 }
 // ---- iCloud sync: your folders and how documents are organised travel with the files ----
-// The documents themselves sync as files in iCloud Drive › Findly (each device reads them itself). Folders and each
-// document's folder, order and on/off state go in a small library file next to them; the newest one wins.
+// The documents themselves sync as files in iCloud Drive › Findly. Folders and each document's folder, order and
+// on/off state go in a small library file next to them, put together change by change (see libstate.js).
 const STATE = '.findly/library.json';
 const ME = (() => { try { let id = localStorage.getItem('instant-search:device'); if (!id) { id = uid(); localStorage.setItem('instant-search:device', id); } return id; } catch { return 'device'; } })();
 let cloudOn = false, bgSync = true, stateT = 0, applying = false;
+let cloudAway = false; // the library is in iCloud, but iCloud Drive isn't there right now: nothing is looked at or removed
 let cloudSwitching = null; // 'on' / 'off' while the library moves into or out of iCloud
+// names with accents can be written two ways; the shared file and every device use one
+const nfc = (s) => String(s).normalize('NFC');
 // Each document's text, as read on whichever device added it, shared next to the documents in iCloud: another
 // device brings the document in straight from it (no reading 27,000 pages again, no waiting for the download).
 const SIDE_DIR = '.findly/index/';
-const sideKey = (name) => `${SIDE_DIR}${name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-')}.json`;
+const safeName = (name) => name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-');
+// The size is part of the name: documents called the same in different folders ("Chapter 1.pdf") each have their own
+// (sharing one, they kept overwriting each other's). The app looks for the same name: ISCloudSync.sideKey.
+const sideKey = (name, size) => {
+  let safe = safeName(nfc(name));
+  const u8 = new TextEncoder().encode(safe);
+  if (u8.length > 200) { let h = 0x811c9dc5; for (const b of u8) h = Math.imul(h ^ b, 0x01000193) >>> 0; safe = `${[...safe].slice(0, 40).join('')}~${h.toString(16)}`; }
+  return `${SIDE_DIR}${safe}.${size || 0}.json`;
+};
+const oldSideKey = (name) => `${SIDE_DIR}${safeName(name)}.json`; // how older versions named it
 const SIDE_META = ['kind', 'pages', 'labels', 'labelsV', 'marks', 'marksV', 'hash', 'noText', 'names', 'nameAs', 'source', 'v', 'baseUrl', 'hasOriginal'];
+// text files known to be shared already (remembered, so every start doesn't look at each one)
+const shared = (() => {
+  let set = new Set();
+  try { set = new Set(JSON.parse(localStorage.getItem('findly:shared') || '[]')); } catch {}
+  const save = () => { try { localStorage.setItem('findly:shared', JSON.stringify([...set])); } catch {} };
+  return { has: (k) => set.has(k), add(k) { if (!set.has(k)) { set.add(k); save(); } }, delete(k) { if (set.delete(k)) save(); }, clear() { set.clear(); save(); } };
+})();
+/** Leaves a document's text for your other devices. → whether it had to (it may be there already). */
 async function writeSidecar(doc, pages) {
-  if (!cloudOn || !isNative || !doc || doc.status) return;
+  if (!cloudOn || !isNative || !doc || doc.status) return false;
+  const key = sideKey(doc.name, doc.size);
   try {
-    const text = pages || (nativeIndex ? await S.texts.all(doc.id) : S.texts.get(doc.id));
-    if (!text?.length) return;
-    const meta = Object.fromEntries(SIDE_META.filter((k) => doc[k] !== undefined).map((k) => [k, doc[k]]));
-    await writeBytes(sideKey(doc.name), JSON.stringify({ v: 1, name: doc.name, size: doc.size || 0, meta, pages: [...text] }));
-  } catch {}
+    const meta = Object.fromEntries(SIDE_META.filter((k) => doc[k] != null).map((k) => [k, doc[k]]));
+    if (shareText) { // the iPhone: straight from its database, never through here
+      await S.texts.flushed();
+      const did = await shareText(doc, meta);
+      shared.add(key);
+      return did;
+    }
+    const text = pages || S.texts.get(doc.id);
+    if (!text?.length) return false;
+    // a couple of hundred pages at a time, so a long manual isn't put together whole
+    const enc = new TextEncoder();
+    const whole = (t) => (t.toWellFormed ? t.toWellFormed() : t);
+    let head = JSON.stringify({ v: 1, name: doc.name, size: doc.size || 0, meta }).slice(0, -1) + ',"pages":[';
+    for (let a = 0; a < text.length; a += 200) {
+      const last = a + 200 >= text.length;
+      const part = head + text.slice(a, a + 200).map((t) => JSON.stringify(whole(t))).join(',') + (last ? ']}' : ',');
+      head = '';
+      await Files.write({ path: key, data: b64(enc.encode(part)), append: a > 0, last });
+    }
+    shared.add(key);
+    return true;
+  } catch { return false; }
 }
-// on turning iCloud on: every document already here gets its text shared, a few at a time in the background
+/** A document's text as another device read it, if it's of this very file: → { pages, meta } */
+async function readSidecar(path, doc) {
+  const s = JSON.parse(new TextDecoder().decode(await readBytes(path)));
+  if (!Array.isArray(s.pages) || !s.pages.length || (s.size && doc.size && s.size !== doc.size) || (s.name && nfc(s.name) !== nfc(doc.name))) return null;
+  return { pages: s.pages, meta: s.meta || {} };
+}
+// with iCloud on: every document already here gets its text shared, one at a time in the background
+let sharing = false;
 async function shareAllText() {
-  const listing = await listAll().catch(() => ({ files: [] }));
-  const have = new Set([...(listing.files || []).map((f) => f.path), ...(listing.waiting || [])]); // (in iCloud, here or not)
-  const todo = S.docs.filter((d) => !d.status && !have.has(sideKey(d.name)));
-  for (let i = 0; i < todo.length; i++) {
-    if (!cloudOn) return;
-    libStatus.show(`Sharing your library with iCloud · ${i + 1} of ${todo.length}`, i / todo.length);
-    await writeSidecar(todo[i]);
-  }
-  if (todo.length) libStatus.done('Your library is in iCloud');
+  if (sharing || !cloudOn) return;
+  if (bring.total || S.docs.some((d) => d.status)) { setTimeout(shareAllText, 30000); return; } // (not while a library is coming in)
+  sharing = true;
+  try {
+    const listing = await listAll();
+    const have = new Set([...(listing.files || []).map((f) => f.path), ...(listing.waiting || [])]); // (in iCloud, here or not)
+    const todo = S.docs.filter((d) => !d.status && !have.has(sideKey(d.name, d.size)) && !(shared.has(sideKey(d.name, d.size)) && have.has(oldSideKey(d.name))));
+    let did = 0;
+    for (let i = 0; i < todo.length; i++) {
+      if (!cloudOn || cloudSwitching) return;
+      if (await writeSidecar(todo[i])) did++;
+      if (did) libStatus.show(`Sharing your library with iCloud · ${i + 1} of ${todo.length}`, i / todo.length);
+    }
+    if (did) libStatus.done('Your library is in iCloud');
+  } catch {} finally { sharing = false; }
 }
-function scheduleState() {
+// ---- folders and order ----
+// what this device last knew of them, with when each was changed
+const LIB_KEY = 'findly:libState';
+let libMem;
+const lib = () => { if (libMem === undefined) { try { libMem = JSON.parse(localStorage.getItem(LIB_KEY) || 'null'); } catch { libMem = null; } } return libMem; };
+function setLib(v) {
+  libMem = v;
+  try { v ? localStorage.setItem(LIB_KEY, JSON.stringify(v)) : localStorage.removeItem(LIB_KEY); } catch {}
+}
+// a document's file is somewhere else in the folder now: what's known about its place goes with it, as it was. (Taken
+// for something new, a device that only followed the move would put its own older idea of the place first.)
+function movedRecord(from, to) {
+  const l = cloudOn && lib(), r = l?.docs?.[nfc(from)];
+  if (!r) return;
+  delete l.docs[nfc(from)];
+  l.docs[nfc(to)] ??= r;
+  setLib(l);
+}
+function scheduleState(ms = 1200) {
   if (!cloudOn || applying) return;
   clearTimeout(stateT);
-  stateT = setTimeout(writeState, 1200);
+  stateT = setTimeout(() => syncState().catch(() => {}), ms);
 }
-async function readState(onDisk) {
-  if (onDisk && !onDisk.has(STATE)) return null; // not here (or still coming down from iCloud)
-  try { return JSON.parse(new TextDecoder().decode(await readBytes(STATE))); } catch { return null; }
+let stateRun = null, stateMore = false, stateBad = 0;
+/** Brings this device's folders and order, and the shared ones, together. */
+function syncState() {
+  if (!isNative || !cloudOn || cloudSwitching) return Promise.resolve();
+  if (stateRun) { stateMore = true; return stateRun; }
+  stateRun = (async () => { do { stateMore = false; await syncStateOnce(); } while (stateMore); })().finally(() => { stateRun = null; });
+  return stateRun;
 }
-// folders from your other devices join this one's (the same folder keeps one entry)
-function mergeFolders(list) {
-  const mine = new Map(S.folders.map((f) => [f.id, f]));
-  const moved = [];
-  for (const f of list) {
-    // a folder of the same name made here separately becomes the shared one (its documents go with it)
-    const twin = S.folders.find((x) => x.id !== f.id && x.name === f.name && !list.some((y) => y.id === x.id));
-    if (twin) {
-      mine.delete(twin.id);
-      for (const d of S.docs) if (d.folderId === twin.id) { d.folderId = f.id; if (!d.status) moved.push(d); }
-    }
-    mine.set(f.id, { ...mine.get(f.id), ...f });
+async function syncStateOnce() {
+  const all = await listAll().catch(() => null);
+  if (!all || !cloudOn) return;
+  const have = new Set([...(all.files || []).map((f) => f.path), ...(all.waiting || [])].map(nfc));
+  const here = (all.files || []).some((f) => f.path === STATE);
+  // there is one, but it's not here yet: nothing is saved over what hasn't been seen
+  if (!here && (have.has(STATE) || all.gathering)) { scheduleState(6000); return; }
+  let theirs = null;
+  if (here) {
+    try { theirs = readable(JSON.parse(new TextDecoder().decode(await readBytes(STATE)))); stateBad = 0; } catch {}
+    if (!theirs && ++stateBad < 6) { scheduleState(5000); return; } // (half way through being replaced, most likely)
   }
-  S.folders = [...mine.values()];
-  store.putFolders(S.folders).catch(() => {});
-  if (moved.length) store.updateDocs(moved.map(stripMeta)).catch(() => {});
-}
-async function writeState() {
   const paths = await store.paths();
-  const docs = {};
-  // what's on your other devices and hasn't reached this one yet keeps its place (it used to be wiped out by the
-  // first device to save, so a newly connected iPad reset the iPhone's order and folders)
-  const prev = await readState();
-  if (prev?.docs) {
-    const listing = await listAll().catch(() => null);
-    const there = new Set([...(listing?.files || []).map((f) => f.path), ...(listing?.waiting || [])]);
-    const mine = new Set(paths.values());
-    for (const [p, m] of Object.entries(prev.docs)) if (!mine.has(p) && there.has(p)) docs[p] = m;
-  }
-  for (const d of S.docs) { const p = paths.get(d.id); if (p && !d.status) docs[p] = { folderId: d.folderId || null, order: d.order || 0, enabled: d.enabled !== false, name: d.name }; }
-  const folders = [...S.folders];
-  for (const f of prev?.folders || []) if (!folders.some((x) => x.id === f.id) && Object.values(docs).some((m) => m.folderId === f.id)) folders.push(f);
-  const at = Date.now();
-  await writeBytes(STATE, JSON.stringify({ v: 1, at, device: ME, folders, docs })).catch(() => {});
-  try { localStorage.setItem('instant-search:stateAt', String(at)); } catch {}
-}
-async function applyState({ force = false } = {}) {
   if (!cloudOn) return;
-  const st = await readState();
-  if (!st) return;
-  const seen = Number(localStorage.getItem('instant-search:stateAt') || 0);
-  if (!force && st.at <= seen) return;
+  // (no waiting from here on, so nothing changes in between)
+  const live = { docs: {}, folders: S.folders.map((f) => ({ ...f })) };
+  const at = new Map();
+  for (const d of S.docs) {
+    const p = !d.status && paths.get(d.id);
+    if (!p) continue;
+    at.set(nfc(p), d);
+    live.docs[nfc(p)] = { folderId: d.folderId && folderById(d.folderId) ? d.folderId : null, order: d.order || 0, pos: d.pos, enabled: d.enabled !== false };
+  }
+  const r = reconcile({ mine: lib(), theirs, live, me: ME, has: (p) => all.gathering || have.has(p) });
   applying = true;
   try {
-    // a newer state replaces the folders; a first look (turning iCloud on) joins them to this device's own
-    if (force) mergeFolders(st.folders || []);
-    else { S.folders = st.folders || []; await store.putFolders(S.folders).catch(() => {}); }
-    const ids = new Map([...(await store.paths())].map(([id, p]) => [p, id]));
-    const changed = [];
-    for (const [p, m] of Object.entries(st.docs || {})) {
-      const doc = docById(ids.get(p));
-      if (!doc) continue;
-      Object.assign(doc, { folderId: m.folderId && S.folders.some((f) => f.id === m.folderId) ? m.folderId : null, order: m.order, enabled: m.enabled });
-      if (!doc.status) changed.push(doc); // ones still being read are saved with it when they're done
+    if (r.folders) {
+      const ids = new Set(r.folders.map((f) => f.id));
+      for (const f of S.folders) if (!ids.has(f.id)) store.deleteFolder(f.id).catch(() => {});
+      S.folders = r.folders.map(({ t, by, ...f }) => { const was = folderById(f.id); return { ...f, collapsed: was?.collapsed || false }; }).sort((a, b) => (a.order || 0) - (b.order || 0));
+      store.putFolders(S.folders).catch(() => {});
     }
-    S.docs.sort((a, b) => (a.order || 0) - (b.order || 0));
-    if (changed.length) await store.updateDocs(changed.map(stripMeta)).catch(() => {});
-    if (st.at > seen) localStorage.setItem('instant-search:stateAt', String(st.at));
-    renderLibrary();
-    runSearch({ keepScroll: true });
+    const docs = Object.keys(r.docs).map((p) => {
+      const d = at.get(p), { pos, ...rest } = r.docs[p];
+      Object.assign(d, rest);
+      if (pos == null) delete d.pos; else d.pos = pos;
+      return d;
+    });
+    if (docs.length) {
+      S.docs.sort((a, b) => (a.order || 0) - (b.order || 0));
+      store.updateDocs(docs.map(stripMeta)).catch(() => {});
+    }
+    if (r.folders || docs.length) refreshSoon();
   } finally { applying = false; }
+  setLib(r.state);
+  if (r.changed) await writeBytes(STATE, JSON.stringify(toFile(r.state, ME))).catch(() => scheduleState(15000));
 }
 async function syncCloud() {
   await syncFolder();
-  await applyState();
+  await syncState();
   indexSpotlight();
 }
 // iCloud on: the library is iCloud Drive › Findly, the folder all your Apple devices share. Turning it on moves the
@@ -4524,29 +4902,46 @@ async function toggleCloud() {
     try { r = await setCloud(on); } catch (e) { toast(`Couldn’t change iCloud sync: ${e?.message || e}`, { ms: 7000 }); return; }
     if (r?.switching) {
       cloudSwitching = r.switching;
+      watchSwitch();
       libStatus.show(switchLine(on), null);
       toast(on ? 'Moving your library into iCloud Drive › Findly. Keep using Findly meanwhile.' : 'Copying your library onto this device. Your other devices keep theirs in iCloud.', { ms: 5000 });
     }
   } finally { cloudBusy = false; }
 }
+// (remembered here too: iCloud missing at a start must never look like an empty library)
+function noteCloud() { cloudAway = false; try { cloudOn ? localStorage.setItem('findly:inCloud', '1') : localStorage.removeItem('findly:inCloud'); } catch {} }
 function onCloudSwitch(e) {
   if (!e) return;
   cloudSwitching = e.on ? 'on' : 'off';
   libStatus.show(switchLine(!!e.on, e.done, e.total, e.waiting), e.total ? e.done / e.total : null);
 }
+// The word that a move is done can come just before the answer that said it had started (with little or nothing to
+// move, on a new iPad say): the page then waited for it for ever. So it's asked about now and then too.
+let switchT = 0;
+function watchSwitch() {
+  clearTimeout(switchT);
+  if (!cloudSwitching) return;
+  switchT = setTimeout(async () => {
+    const st = await cloudStatus().catch(() => null);
+    if (cloudSwitching && st && !st.switching) onCloudSwitched({ on: st.on }); else watchSwitch();
+  }, 3000);
+}
 async function onCloudSwitched(e) {
+  clearTimeout(switchT);
   cloudSwitching = null;
   libraryMoved();
   const st = await cloudStatus().catch(() => ({ on: !!e?.on }));
   cloudOn = !!st.on;
-  try { localStorage.removeItem('instant-search:stateAt'); } catch {} // take the folder's own organisation
+  noteCloud();
+  setLib(null); // joining (or leaving) the shared library: its organisation counts from here on
+  shared.clear();
+  missingAt.clear();
   if (e?.error) libStatus.done(`Couldn’t switch iCloud sync: ${e.error}`);
   else if (cloudOn) libStatus.done(e?.failed ? `Your library is in iCloud · ${plural(e.failed, 'document')} couldn’t move and stayed on this device` : 'Your library is in iCloud Drive › Findly');
   else libStatus.done(e?.failed ? `Your library is on this device · ${plural(e.failed, 'document')} couldn’t be copied` : 'Your library is on this device (On My iPhone › Findly)');
   await syncFolder();
   if (cloudOn) {
-    await applyState({ force: true });
-    await writeState();
+    await syncState();
     shareAllText();
   }
   indexSpotlight();
@@ -4570,32 +4965,46 @@ async function changeLibraryFolder() {
   renderLibrary();
   cloudOn = !!(await cloudStatus()).on;
   toast(cloudOn ? `Library folder: ${p} (in iCloud Drive: syncing with your Apple devices)` : `Library folder: ${p}`, { ms: 6000 });
-  try { localStorage.removeItem('instant-search:stateAt'); } catch {} // take the folder's own organisation
-  syncCloud();
+  setLib(null); // take the folder's own organisation
+  shared.clear();
+  syncCloud().catch(() => {});
 }
 
 function nativeSetup() {
   if (!isNative) return;
   document.documentElement.classList.add('native');
-  for (const k of ['updateDoc', 'updateDocs', 'putFolders', 'deleteFolder', 'addDoc']) { // any change to the library: tell your other devices
+  for (const k of ['updateDoc', 'updateDocs', 'putFolders', 'deleteFolder', 'addDoc', 'setPath']) { // any change to the library: tell your other devices
     const orig = store[k];
     store[k] = (...a) => { scheduleState(); return orig.apply(store, a); };
   }
   if (platform === 'windows') document.documentElement.classList.add('desktop-app');
-  if (platform === 'windows') addEventListener('focus', () => applyState()); // changes from your other devices
+  // Windows: changes from your other devices, looked for now and then (iCloud for Windows doesn't say)
+  if (platform === 'windows') setInterval(() => { if (cloudOn && !document.hidden) syncCloud().catch(() => {}); }, 30000);
   // (with iCloud on, documents whose text isn't shared yet get it shared, quietly, once things have settled)
   // (listening before asking, so a move that finishes in between isn't missed)
   Files.addListener('cloudSwitch', onCloudSwitch);
   Files.addListener('cloudSwitched', onCloudSwitched);
-  cloudStatus().then((st) => {
+  const hello = () => cloudStatus().then((st) => {
+    if (cloudOn !== !!st.on) libraryMoved();
     cloudOn = !!st.on;
+    const was = localStorage.getItem('findly:inCloud') === '1';
+    cloudAway = platform === 'ios' && was && !cloudOn && !st.available && !st.switching;
+    if (cloudAway) throw new Error('iCloud Drive isn’t available right now');
+    noteCloud();
     bgSync = st.background !== false;
     cloudSwitching = st.switching || null;
-    if (cloudSwitching) libStatus.show(switchLine(cloudSwitching === 'on'), null);
+    if (cloudSwitching) { libStatus.show(switchLine(cloudSwitching === 'on'), null); watchSwitch(); }
     return syncCloud();
-  }).then(() => { if (cloudOn) setTimeout(shareAllText, 8000); }).catch(() => {});
-  Files.addListener('changed', () => syncCloud());
-  Files.addListener('incoming', () => syncFolder().then(indexSpotlight));
+  });
+  hello().catch((e) => {
+    // iCloud isn't there yet (just after a restart, or signed out), or on Windows the library's folder isn't: the
+    // library stays as it is, and it's looked for again
+    if (platform === 'windows') toast(`${e?.message || e}. Your library is kept as it was.`, { ms: 9000 });
+    const again = () => setTimeout(() => hello().catch(again), 20000);
+    again();
+  }).then(() => { setTimeout(shareAllText, 8000); });
+  Files.addListener('changed', () => (cloudOn || platform !== 'ios' ? syncCloud() : hello()).catch(() => {}));
+  Files.addListener('incoming', () => syncFolder().then(indexSpotlight).catch(() => {}));
   Files.addListener('imported', onImported);
   Files.addListener('synced', onSynced);
   // documents dropped into the folder in Files while Findly was in the background: pick them up on coming back
@@ -4607,7 +5016,7 @@ function nativeSetup() {
   };
   document.addEventListener('visibilitychange', lookAgain);
   addEventListener('focus', lookAgain);
-  Files.takeIncoming().then((r) => { if (r?.files?.length) syncFolder(); }).catch(() => {});
+  Files.takeIncoming().then((r) => { if (r?.files?.length) return syncFolder(); }).catch(() => {});
   Link.addListener('open', openFromSystem);
 }
 
@@ -6084,19 +6493,20 @@ async function exportAll() {
       const name = `Backup ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.isbackup`;
       const st = await backupStream();
       const { path } = await Files.freeName({ name, folder: 'Backups' });
-      await writeBytes(path, st.head);
-      let done = st.head.length;
-      for (const p of st.parts) {
+      let done = 0;
+      const parts = [{ read: async () => new Blob([st.head]) }, ...st.parts];
+      for (const p of parts) {
         const blob = await p.read();
         const u8 = new Uint8Array(await blob.arrayBuffer());
-        for (let i = 0; i < u8.length; i += 3 << 20) {
-          await Files.write({ path, data: b64(u8.subarray(i, i + (3 << 20))), append: true });
+        const end = p === parts[parts.length - 1]; // the file appears once all of it is written
+        for (let i = 0; i < u8.length || (end && !i); i += 3 << 20) {
+          await Files.write({ path, data: b64(u8.subarray(i, i + (3 << 20))), append: done + i > 0, last: end && i + (3 << 20) >= u8.length });
         }
         done += u8.length;
         libStatus.show('Making the backup', done / st.size);
       }
       libStatus.hide();
-      toast(`Backup saved in ${platform === 'windows' ? 'your library folder' : 'Files › On My iPhone › Findly'} › ${path} (${fmtSize(st.size)})`, { ms: 8000 });
+      toast(`Backup saved in ${platform === 'windows' ? 'your library folder' : 'Files › On My iPhone › Findly'} › ${path} (${fmtSize(st.size)})${st.summary.missing ? `. ${plural(st.summary.missing, 'document')} couldn’t be fetched from iCloud, so ${st.summary.missing === 1 ? 'its file isn’t' : 'their files aren’t'} in it` : ''}`, { ms: st.summary.missing ? 15000 : 8000 });
     } catch (err) {
       libStatus.hide();
       toast(`Couldn’t make the backup: ${err?.message || err}`, { ms: 6000 });
@@ -6161,7 +6571,7 @@ async function refreshLibrary() {
   syncControls();
   runSearch({ keepScroll: true });
   updateStorage();
-  if (isNative) { scheduleState(); indexSpotlight(); }
+  if (isNative) { scheduleState(); indexSpotlight(); if (cloudOn) setTimeout(shareAllText, 3000); }
   labelOlderDocs();
 }
 async function importBackup(file) {
@@ -6219,8 +6629,8 @@ async function openClear() {
     rows.push({ doc: d, title: d.name, detail: `${plural(S.texts.get(d.id)?.length || d.pages || 0, 'page')}${f ? ` · in “${esc(f.name)}”` : ''}` });
   }
   const res = await review({
-    title: 'Remove from this device',
-    intro: 'Tick what to remove. You’ll be asked to confirm next.',
+    title: cloudOn ? 'Remove from your library' : 'Remove from this device',
+    intro: `Tick what to remove. You’ll be asked to confirm next.${cloudOn ? ' <b>iCloud sync is on, so it’s removed from all your devices.</b> To clear only this one, turn iCloud sync off first.' : ''}`,
     rows,
     options: [{ id: 'settings', label: 'If removing the whole app: also reset settings (theme, shortcuts, zoom, download helper)' }],
     apply: 'Continue',
@@ -6234,7 +6644,7 @@ async function openClear() {
   const what = everything ? 'everything in Findly' : [docs.size && plural(docs.size, 'document'), folders.length && plural(folders.length, 'folder')].filter(Boolean).join(' and ');
   const sure = await review({
     title: `Remove ${what}?`,
-    intro: `This deletes ${everything ? 'all your documents, folders and linked pages' : 'them'} from this device and can’t be undone.${everything && res.options.settings ? ' Your settings will be reset too.' : ''}`,
+    intro: `This deletes ${everything ? 'all your documents, folders and linked pages' : 'them'} from ${cloudOn ? '<b>iCloud and all your devices</b>' : 'this device'} and can’t be undone.${everything && res.options.settings ? ' Your settings will be reset too.' : ''}`,
     rows: [],
     apply: 'Remove',
     danger: true,
@@ -6243,6 +6653,7 @@ async function openClear() {
   finalizeRemoval();
   if (active === reader && docs.has(docById(reader.docId))) closeReader();
   if (everything) {
+    const was = cloudOn ? S.docs : [];
     S.docs.forEach((d) => { closePdf(d.id); forgetHtml(d.id); });
     S.docs = [];
     S.folders = [];
@@ -6250,6 +6661,7 @@ async function openClear() {
     saveWatch();
     S.texts.clear();
     await store.clear().catch(() => {});
+    for (const d of was) removeFile(sideKey(d.name, d.size));
     if (res.options.settings) {
       for (const k of ['instant-search:prefs', 'instant-search:helper', 'instant-search:direct', 'instant-search:watched']) try { localStorage.removeItem(k); } catch {}
       location.reload();
@@ -6263,6 +6675,7 @@ async function openClear() {
       store.deleteDoc(d.id).catch(() => {});
     }
     S.docs = S.docs.filter((d) => !docs.has(d));
+    for (const d of docs) dropShared(d);
     for (const f of folders) store.deleteFolder(f.id).catch(() => {});
     S.folders = S.folders.filter((f) => !folders.includes(f));
   }
@@ -6443,7 +6856,7 @@ async function restoreSnap(s, an = null) {
     override.clear();
     for (const [k, v] of s.override) override.set(k, v);
     if (!s.reader && active === reader) closeReader();
-    runSearch();
+    await runSearch();
     results.revealed = new Map([...s.revealed].map(([k, set]) => [k, new Set(set)]));
     cropOpen.clear();
     for (const [k, v] of s.cropOpen) cropOpen.set(k, { ...v });
@@ -6457,7 +6870,7 @@ async function restoreSnap(s, an = null) {
       renderView(results);
       // stay put; only if what you were looking at is gone (another search) go back to where that one was
       if (!(an && holdAnchor(an))) {
-        const art = s.at?.doc != null ? results.pageEls.get(pkey(s.at.doc, s.at.n)) : null;
+        const art = s.at?.doc != null && results.info.has(pkey(s.at.doc, s.at.n)) ? artFor(results, s.at.doc, s.at.n) : null;
         if (art) window.scrollBy({ top: art.getBoundingClientRect().top - s.at.off, behavior: 'instant' });
         else if (s.at) window.scrollTo({ top: s.at.y, behavior: 'instant' });
       }
@@ -6861,8 +7274,10 @@ function bind() {
   q.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (searchTimer && prefs.q !== q.value) { clearTimeout(searchTimer); runSearch(); }
-      step(e.shiftKey ? -1 : 1);
+      const dir = e.shiftKey ? -1 : 1;
+      if (prefs.q !== q.value) runSearch().then(() => step(dir)); // what's typed now, not the results still on screen
+      else if (document.body.classList.contains('searching')) stepWhenDone = dir;
+      else step(dir);
     } else if (e.key === 'Escape') {
       if (q.value) { q.value = ''; runSearch(); } else q.blur();
     }
@@ -7440,16 +7855,10 @@ function pageCursor(v, arr) {
     return { i: arr.findIndex((x) => v.cur >= x.p.h0 && v.cur < x.p.h0 + x.p.count), inside: true };
   }
   const top = topOffset() + ($('.doc-head')?.offsetHeight || 0);
-  let lo = 0, hi = arr.length - 1, idx = arr.length;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const a = artFor(v, arr[mid].R.doc.id, arr[mid].p.n);
-    const r = a ? a.getBoundingClientRect() : { bottom: 0 };
-    if (r.bottom > top + 40) { idx = mid; hi = mid - 1; } else lo = mid + 1;
-  }
-  if (idx >= arr.length) return { i: arr.length - 1, inside: true };
-  const a = artFor(v, arr[idx].R.doc.id, arr[idx].p.n);
-  return { i: idx, inside: a ? a.getBoundingClientRect().top < top + 60 : true };
+  const at = hitPageAt(v, top + 40);
+  const i = at ? arr.findIndex((x) => x.p === at.p) : -1;
+  if (i < 0) return { i: arr.length - 1, inside: true };
+  return { i, inside: at.art.getBoundingClientRect().top < top + 60 };
 }
 function stepPage(dir) {
   const v = active;
@@ -8424,12 +8833,23 @@ async function start() {
     const [docs, folders] = await Promise.all([store.allDocs(), store.allFolders()]);
     S.folders = folders.sort((a, b) => (a.order || 0) - (b.order || 0));
     await loadTexts();
+    // removed just before the app was closed (within the few seconds Undo is offered): finished now
+    let removing = null;
+    try { removing = localStorage.getItem('findly:removing'); localStorage.removeItem('findly:removing'); } catch {}
+    if (removing && docs.some((d) => d.id === removing)) { S.texts.delete(removing); await store.deleteDoc(removing).catch(() => {}); docs.splice(docs.findIndex((d) => d.id === removing), 1); }
     S.docs = docs.filter((d) => S.texts.has(d.id)).sort((a, b) => (a.order || 0) - (b.order || 0));
+    if (nativeIndex) {
+      for (const d of docs) if (!S.texts.has(d.id)) lost.set(d.id, d); // (see syncFolder)
+      const known = new Set(docs.map((d) => d.id));
+      const extra = [...S.texts.keys()].filter((id) => !known.has(id));
+      for (const id of extra) S.texts.detach(id);
+      sweepTexts(extra);
+    }
   } catch (e) {
     if (stuckStorage(e)) storageStuck('Your library couldn’t be loaded because');
     else toast('This browser is blocking local storage (a Private tab?), so documents won’t be kept after you close the page.');
   }
-  runSearch();
+  const first = runSearch();
   applyZoom();
   updateStorage();
   labelOlderDocs();
@@ -8437,7 +8857,8 @@ async function start() {
   // whatever opened the app (a link, Spotlight, a Shortcut) is picked up first, so a link's page wins over where
   // you were last time
   const pending = isNative ? await Link.takePending().catch(() => null) : null;
-  if (/^#find\?/.test(location.hash) || /#find\?/.test(pending?.url || '')) checkSuddenStop(null); else restorePlace();
+  if (/^#find\?/.test(location.hash) || /#find\?/.test(pending?.url || '')) checkSuddenStop(null);
+  else first.then(restorePlace).catch(() => {}); // (once there are results to go back to)
   openFromSystem(pending);
   for (const d of S.docs) if (d.marks) sendMarks(d);
   setTimeout(markOlderDocs, 15000);
